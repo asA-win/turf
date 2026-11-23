@@ -387,6 +387,8 @@ class TournamentMatchOut(BaseModel):
     venue_pitch: Optional[str] = None
     scheduled_time: Optional[str] = None
     notes: Optional[str] = None
+    mvp_player_name: Optional[str] = None
+    events: Optional[List[dict]] = None
     created_at: datetime
     updated_at: datetime
     class Config:
@@ -397,6 +399,77 @@ class TournamentMatchScoreUpdate(BaseModel):
     team_b_score: int
     status: Optional[str] = "completed"
     winner_name: Optional[str] = None
+    mvp_player_name: Optional[str] = None
+    events: Optional[List[dict]] = None
+    notes: Optional[str] = None
+
+# --- Tournament Statistics Schemas ---
+class TournamentGeneralStats(BaseModel):
+    total_matches_scheduled: int = 0
+    matches_played: int = 0
+    matches_completed: int = 0
+    matches_remaining: int = 0
+    total_teams: int = 0
+    total_players: int = 0
+    total_score: int = 0
+    average_score_per_match: float = 0.0
+    score_unit: str = "Goals"
+    win_distribution: dict = {}
+
+class TournamentMatchHighlight(BaseModel):
+    match_id: Optional[int] = None
+    stage: Optional[str] = None
+    team_a: Optional[str] = None
+    team_b: Optional[str] = None
+    team_a_score: Optional[int] = None
+    team_b_score: Optional[int] = None
+    winner: Optional[str] = None
+    loser: Optional[str] = None
+    total_score: Optional[int] = None
+    margin: Optional[int] = None
+    description: Optional[str] = None
+    score_display: Optional[str] = None
+
+class TournamentTeamStats(BaseModel):
+    team_name: str
+    team_tag: Optional[str] = None
+    jersey_color: Optional[str] = None
+    matches_played: int = 0
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+    goals_for: int = 0
+    goals_against: int = 0
+    goal_difference: int = 0
+    win_percentage: float = 0.0
+    points: int = 0
+    streak: int = 0
+    clean_sheets: int = 0
+
+class TournamentPlayerStats(BaseModel):
+    player_name: str
+    team_name: str
+    team_tag: Optional[str] = None
+    stat_name: str
+    stat_value: str
+    stat_count: int = 0
+    role: Optional[str] = None
+    jersey_number: Optional[str] = None
+    rank: int = 1
+
+class TournamentStatsResponse(BaseModel):
+    tournament_id: int
+    title: str
+    sport: str
+    format: str
+    status: str
+    score_unit: str = "Goals"
+    general: TournamentGeneralStats
+    match_highlights: dict = {}
+    team_rankings: List[TournamentTeamStats] = []
+    team_superlatives: dict = {}
+    player_leaderboards: dict = {}
+    records: List[dict] = []
 
 class TournamentFixturesGenerate(BaseModel):
     strategy: Optional[str] = "balanced" # 'balanced', 'seeded', 'random'

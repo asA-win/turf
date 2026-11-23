@@ -263,12 +263,12 @@ async def test_tournament_full_lifecycle_and_ownership(async_client):
         tourn_b_id = res_create_b.json()["id"]
 
         # Verify My Tournaments isolation
-        res_my_a_after = await client.get("/api/v1/tournaments/my", headers=headers_a)
+        res_my_a_after = await client.get("/api/v1/tournaments/my?created_only=true", headers=headers_a)
         my_a_ids = [t["id"] for t in res_my_a_after.json()]
         assert tourn_a_id in my_a_ids
         assert tourn_b_id not in my_a_ids
 
-        res_my_b_after = await client.get("/api/v1/tournaments/my", headers=headers_b)
+        res_my_b_after = await client.get("/api/v1/tournaments/my?created_only=true", headers=headers_b)
         my_b_ids = [t["id"] for t in res_my_b_after.json()]
         assert tourn_b_id in my_b_ids
         assert tourn_a_id not in my_b_ids
@@ -280,3 +280,48 @@ async def test_tournament_full_lifecycle_and_ownership(async_client):
             headers=headers_a
         )
         assert res_a_edit_b.status_code == 403
+
+        # -------------------------------------------------------------
+        # STEP 12: Verify Comprehensive Dynamic Tournament Statistics
+        # -------------------------------------------------------------
+        res_stats = await client.get(f"/api/v1/tournaments/{tourn_a_id}/stats")
+        assert res_stats.status_code == 200, res_stats.text
+        stats = res_stats.json()
+        assert stats["tournament_id"] == tourn_a_id
+        assert stats["sport"] == "Football"
+        assert stats["score_unit"] == "Goals"
+
+        # General Stats Validation
+        general = stats["general"]
+        assert general["total_matches_scheduled"] == 3
+        assert general["matches_played"] == 3
+        assert general["matches_completed"] == 3
+        assert general["matches_remaining"] == 0
+        assert general["total_teams"] == 4
+        assert general["total_score"] == 9  # (3+1) + (0+2) + (2+1)
+        assert general["average_score_per_match"] == 3.0
+        assert general["win_distribution"]["decisive_wins"] == 3
+
+        # Highlights Validation
+        highlights = stats["match_highlights"]
+        assert "highest_scoring_match" in highlights
+        assert highlights["highest_scoring_match"]["total_score"] == 4
+        assert "closest_match" in highlights
+        assert highlights["closest_match"]["margin"] == 1
+        assert "most_dominant_victory" in highlights
+        assert highlights["most_dominant_victory"]["margin"] == 2
+
+        # Team Rankings Validation
+        team_rankings = stats["team_rankings"]
+        assert len(team_rankings) >= 4
+        assert any(tr["wins"] == 2 for tr in team_rankings)
+
+        # Team Superlatives
+        superlatives = stats["team_superlatives"]
+        assert "best_attack" in superlatives
+        assert "best_defense" in superlatives
+        assert "most_wins" in superlatives
+
+        # Records
+        records = stats["records"]
+        assert len(records) > 0

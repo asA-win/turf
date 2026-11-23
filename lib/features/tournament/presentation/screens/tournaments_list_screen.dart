@@ -1781,6 +1781,21 @@ class _TournamentsListScreenState extends ConsumerState<TournamentsListScreen> {
                   // Actions Row
                   Row(
                     children: [
+                      IconButton(
+                        tooltip: 'Tournament Stats',
+                        onPressed: () {
+                          context.push('/tournament-hub', extra: {...tournament, 'initialTab': 5});
+                        },
+                        icon: const Icon(Icons.analytics_rounded, size: 18, color: AppTheme.primaryGreen),
+                        style: IconButton.styleFrom(
+                          backgroundColor: const Color(0xFF142419),
+                          side: const BorderSide(color: Color(0xFF284230)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          padding: const EdgeInsets.all(8),
+                          minimumSize: const Size(36, 36),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
                       if (createdByYou || tournament['isCreator'] == true) ...[
                         Expanded(
                           child: OutlinedButton.icon(

@@ -11,6 +11,7 @@ import 'package:turf_app/core/widgets/bys_bottom_nav_bar.dart';
 import 'package:turf_app/core/widgets/bys_profile_avatar.dart';
 import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 import 'package:turf_app/features/tournament/data/tournament_repository.dart';
+import 'package:turf_app/features/tournament/presentation/widgets/tournament_stats_view.dart';
 
 class TournamentHubScreen extends ConsumerStatefulWidget {
   final Map<String, dynamic>? tournamentData;
@@ -27,7 +28,7 @@ class TournamentHubScreen extends ConsumerStatefulWidget {
 }
 
 class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
-  // Tabs: 0: Teams, 1: Fixtures, 2: Standings, 3: Brackets, 4: Results
+  // Tabs: 0: Teams, 1: Fixtures, 2: Standings, 3: Brackets, 4: Results, 5: Stats
   int _selectedTab = 0;
   String _teamSearchQuery = '';
   String _fixtureFilter = 'All';
@@ -46,7 +47,7 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
     super.initState();
     TournamentRepository.instance.addListener(_onRepoChanged);
     final initTab = widget.tournamentData?['initialTab'] as int?;
-    if (initTab != null && initTab >= 0 && initTab < 5) {
+    if (initTab != null && initTab >= 0 && initTab <= 5) {
       _selectedTab = initTab;
     }
 
@@ -584,6 +585,8 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
           _hubButton(3, Icons.account_tree_rounded, 'Brackets'),
           const SizedBox(width: 8),
           _hubButton(4, Icons.verified_rounded, 'Results'),
+          const SizedBox(width: 8),
+          _hubButton(5, Icons.analytics_rounded, 'Stats'),
         ],
       ),
     );
@@ -657,6 +660,8 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
         return _buildBracketsTab(tournament);
       case 4:
         return _buildResultsTab(tournament);
+      case 5:
+        return TournamentStatsView(tournament: tournament, isCreator: isCreator);
       default:
         return _buildTeamsTab(tournament, isCreator);
     }
@@ -2079,6 +2084,35 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
     final s2Ctrl = TextEditingController(text: '${match['t2Score'] ?? 0}');
     String selectedStatus = match['status'] as String? ?? 'completed';
     if (selectedStatus != 'live' && selectedStatus != 'completed') selectedStatus = 'completed';
+
+    // Collect players from both teams for MVP / MOTM selection
+    final registeredTeams = tournament['registeredTeams'] as List? ?? [];
+    final List<String> availablePlayers = [];
+    for (final r in registeredTeams) {
+      if (r is Map) {
+        final teamName = r['teamName'] as String? ?? '';
+        if (teamName == t1 || teamName == t2) {
+          final players = r['players'] as List? ?? [];
+          for (final p in players) {
+            if (p is Map) {
+              final pName = (p['name'] as String? ?? '').trim();
+              if (pName.isNotEmpty && !availablePlayers.contains(pName)) {
+                availablePlayers.add(pName);
+              }
+            }
+          }
+          final captain = (r['captainName'] as String? ?? '').trim();
+          if (captain.isNotEmpty && !availablePlayers.contains(captain)) {
+            availablePlayers.add(captain);
+          }
+        }
+      }
+    }
+    String? selectedMvp = match['mvpPlayerName'] as String? ?? (match['mvp'] as String?);
+    if (selectedMvp != null && !availablePlayers.contains(selectedMvp)) {
+      availablePlayers.add(selectedMvp);
+    }
+
     bool isSaving = false;
 
     showDialog(
@@ -2088,84 +2122,118 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
           backgroundColor: const Color(0xFF101912),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
           title: Text('Update Match Score', style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Match #${match['matchNumber']} • ${match['stage']}',
-                  style: GoogleFonts.poppins(color: const Color(0xFF8E9E94), fontSize: 11.5)),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(t1, style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12), overflow: TextOverflow.ellipsis),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: s1Ctrl,
-                          keyboardType: TextInputType.number,
-                          textAlign: TextAlign.center,
-                          style: GoogleFonts.poppins(color: AppTheme.primaryGreen, fontWeight: FontWeight.bold, fontSize: 18),
-                          decoration: InputDecoration(
-                            filled: true,
-                            fillColor: const Color(0xFF182A1D),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                            isDense: true,
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Match #${match['matchNumber']} • ${match['stage']}',
+                    style: GoogleFonts.poppins(color: const Color(0xFF8E9E94), fontSize: 11.5)),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(t1, style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12), overflow: TextOverflow.ellipsis),
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: s1Ctrl,
+                            keyboardType: TextInputType.number,
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.poppins(color: AppTheme.primaryGreen, fontWeight: FontWeight.bold, fontSize: 18),
+                            decoration: InputDecoration(
+                              filled: true,
+                              fillColor: const Color(0xFF182A1D),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              isDense: true,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                  Padding(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text('VS', style: GoogleFonts.poppins(fontWeight: FontWeight.bold, color: Colors.white54)),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(t2, style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12), overflow: TextOverflow.ellipsis),
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: s2Ctrl,
+                            keyboardType: TextInputType.number,
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.poppins(color: AppTheme.primaryGreen, fontWeight: FontWeight.bold, fontSize: 18),
+                            decoration: InputDecoration(
+                              filled: true,
+                              fillColor: const Color(0xFF182A1D),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              isDense: true,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Text('Match Status', style: GoogleFonts.poppins(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    ChoiceChip(
+                      label: Text('Live Match', style: GoogleFonts.poppins(fontSize: 11, color: selectedStatus == 'live' ? Colors.black : Colors.white)),
+                      selected: selectedStatus == 'live',
+                      selectedColor: Colors.orangeAccent,
+                      onSelected: (v) => setDlgState(() => selectedStatus = 'live'),
+                    ),
+                    const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: Text('Completed', style: GoogleFonts.poppins(fontSize: 11, color: selectedStatus == 'completed' ? Colors.black : Colors.white)),
+                      selected: selectedStatus == 'completed',
+                      selectedColor: AppTheme.primaryGreen,
+                      onSelected: (v) => setDlgState(() => selectedStatus = 'completed'),
+                    ),
+                  ],
+                ),
+                if (availablePlayers.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  Text('Match MVP / MOTM (Optional)',
+                      style: GoogleFonts.poppins(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 6),
+                  Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: Text('VS', style: GoogleFonts.poppins(fontWeight: FontWeight.bold, color: Colors.white54)),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(t2, style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12), overflow: TextOverflow.ellipsis),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: s2Ctrl,
-                          keyboardType: TextInputType.number,
-                          textAlign: TextAlign.center,
-                          style: GoogleFonts.poppins(color: AppTheme.primaryGreen, fontWeight: FontWeight.bold, fontSize: 18),
-                          decoration: InputDecoration(
-                            filled: true,
-                            fillColor: const Color(0xFF182A1D),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                            isDense: true,
-                          ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF182A1D),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: AppTheme.cardBorder),
+                    ),
+                    child: DropdownButton<String?>(
+                      value: selectedMvp,
+                      isExpanded: true,
+                      underline: const SizedBox(),
+                      dropdownColor: const Color(0xFF101912),
+                      hint: Text('Select Match MVP...', style: GoogleFonts.poppins(color: Colors.white38, fontSize: 12)),
+                      items: [
+                        DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text('None / Undecided', style: GoogleFonts.poppins(color: Colors.white60, fontSize: 12)),
                         ),
+                        ...availablePlayers.map((p) => DropdownMenuItem<String?>(
+                              value: p,
+                              child: Text(p, style: GoogleFonts.poppins(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                            )),
                       ],
+                      onChanged: (val) => setDlgState(() => selectedMvp = val),
                     ),
                   ),
                 ],
-              ),
-              const SizedBox(height: 16),
-              Text('Match Status', style: GoogleFonts.poppins(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  ChoiceChip(
-                    label: Text('Live Match', style: GoogleFonts.poppins(fontSize: 11, color: selectedStatus == 'live' ? Colors.black : Colors.white)),
-                    selected: selectedStatus == 'live',
-                    selectedColor: Colors.orangeAccent,
-                    onSelected: (v) => setDlgState(() => selectedStatus = 'live'),
-                  ),
-                  const SizedBox(width: 8),
-                  ChoiceChip(
-                    label: Text('Completed', style: GoogleFonts.poppins(fontSize: 11, color: selectedStatus == 'completed' ? Colors.black : Colors.white)),
-                    selected: selectedStatus == 'completed',
-                    selectedColor: AppTheme.primaryGreen,
-                    onSelected: (v) => setDlgState(() => selectedStatus = 'completed'),
-                  ),
-                ],
-              ),
-            ],
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -2197,6 +2265,7 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
                           teamBScore: score2,
                           winnerName: winner,
                           status: selectedStatus,
+                          mvpPlayerName: selectedMvp,
                           currentUserId: currentUserId,
                         );
                         if (dlgCtx.mounted) Navigator.pop(dlgCtx);
@@ -2218,6 +2287,9 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
       ),
     );
   }

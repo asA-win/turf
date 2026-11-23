@@ -106,6 +106,20 @@ class TournamentRepository extends ChangeNotifier {
     if (raw['matches'] is List) {
       fixtures = (raw['matches'] as List).map((m) {
         final mMap = Map<String, dynamic>.from(m as Map);
+        String? mvp = mMap['mvp_player_name']?.toString();
+        List<dynamic> events = (mMap['events'] is List) ? (mMap['events'] as List) : [];
+        final rawNotes = mMap['notes']?.toString();
+        if ((mvp == null || mvp.isEmpty) && rawNotes != null && rawNotes.isNotEmpty) {
+          try {
+            final parsedNotes = jsonDecode(rawNotes);
+            if (parsedNotes is Map) {
+              mvp ??= parsedNotes['mvp']?.toString();
+              if (events.isEmpty && parsedNotes['events'] is List) {
+                events = parsedNotes['events'] as List;
+              }
+            }
+          } catch (_) {}
+        }
         return {
           'id': mMap['id'],
           'backendId': mMap['id'],
@@ -122,7 +136,9 @@ class TournamentRepository extends ChangeNotifier {
           'time': mMap['scheduled_time']?.toString() ?? 'Day 1 • 05:00 PM',
           'venue': mMap['venue_pitch']?.toString() ?? '$venue • Center Pitch',
           'pitch': mMap['venue_pitch']?.toString() ?? 'Center Pitch',
-          'notes': mMap['notes']?.toString() ?? '',
+          'notes': rawNotes ?? '',
+          'mvpPlayerName': mvp,
+          'events': events,
         };
       }).toList();
     }
@@ -424,24 +440,45 @@ class TournamentRepository extends ChangeNotifier {
     required int teamBScore,
     String? winnerName,
     String status = 'completed',
+    String? mvpPlayerName,
+    String? notes,
+    List<Map<String, dynamic>>? events,
     int? currentUserId,
   }) async {
     try {
       final backendId = _extractBackendId(tournamentId);
-      final res = await dio.put('/tournaments/$backendId/matches/$matchId/score', data: {
+      final payload = <String, dynamic>{
         'team_a_score': teamAScore,
         'team_b_score': teamBScore,
         'status': status,
-        'winner_name': winnerName,
-      });
+        if (winnerName != null) 'winner_name': winnerName,
+        if (mvpPlayerName != null) 'mvp_player_name': mvpPlayerName,
+        if (notes != null) 'notes': notes,
+        if (events != null) 'events': events,
+      };
+      final res = await dio.put('/tournaments/$backendId/matches/$matchId/score', data: payload);
       if (res.data is Map) {
-        // Refresh tournament details to sync brackets
+        // Refresh tournament details to sync brackets and statistics
         await fetchTournamentDetails(dio, backendId, currentUserId: currentUserId);
         return Map<String, dynamic>.from(res.data as Map);
       }
     } catch (e) {
       debugPrint('[TOURNAMENT REPO] Error updating match score: $e');
       rethrow;
+    }
+    return null;
+  }
+
+  /// Fetch dedicated tournament statistics from backend
+  Future<Map<String, dynamic>?> fetchTournamentStats(Dio dio, dynamic tournamentId) async {
+    try {
+      final backendId = _extractBackendId(tournamentId);
+      final res = await dio.get('/tournaments/$backendId/stats');
+      if (res.data is Map) {
+        return Map<String, dynamic>.from(res.data as Map);
+      }
+    } catch (e) {
+      debugPrint('[TOURNAMENT REPO] Error fetching tournament stats: $e');
     }
     return null;
   }

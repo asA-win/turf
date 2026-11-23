@@ -2290,9 +2290,6 @@ class _TournamentHubScreenState extends ConsumerState<TournamentHubScreen> {
       ),
     );
   }
-      ),
-    );
-  }
 
   // ==========================================
   // MODAL: EDIT TOURNAMENT DETAILS (CREATOR ONLY)

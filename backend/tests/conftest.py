@@ -1,11 +1,14 @@
 import pytest
 import asyncio
+import secrets
 import sys
 import os
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+os.environ["ENVIRONMENT"] = "test"
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
-os.environ["ALLOW_DEV_OTP"] = "true"
+os.environ["ALLOW_DEV_OTP"] = "false"
+os.environ.setdefault("SECRET_KEY", secrets.token_urlsafe(48))
 
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession

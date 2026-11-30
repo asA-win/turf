@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException
+import math
+import re
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List, Optional
@@ -9,7 +11,11 @@ from app.schemas.schemas import (
     User as UserSchema, UserCreate, UserUpdate, FCMTokenCreate, FCMToken as FCMTokenSchema,
     UserUpdateRole, WalletResponse, WalletTransactionResponse, ReferralResponse
 )
-from app.core.security import get_current_user, hash_password
+from app.core.security import (
+    get_current_user,
+    get_verified_firebase_user,
+    resolve_user_from_claims,
+)
 from app.core.websocket_manager import ws_manager
 import logging
 
@@ -17,7 +23,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-async def get_db_user(db: AsyncSession, firebase_uid: str) -> User:
+async def get_db_user(db: AsyncSession, firebase_uid: Optional[str]) -> Optional[User]:
+    if not firebase_uid:
+        return None
     result = await db.execute(select(User).filter(User.firebase_uid == firebase_uid))
     return result.scalar_one_or_none()
 
@@ -43,53 +51,53 @@ async def check_availability(
 @router.get("/search")
 async def search_users(
     q: Optional[str] = "",
-    db: AsyncSession = Depends(get_db)
+    query: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
 ):
     """
-    Search platform players by username, full name, email, or phone.
-    Returns list of matching users formatted for community friends and messaging.
+    Search platform players by display name for authenticated community messaging.
+    Never exposes raw email, phone, role, or account identifiers.
     """
-    query_str = (q or "").strip().lower()
-    # Strip any leading @ symbols entered by user
-    clean_q = query_str.lstrip("@").strip()
+    caller = await resolve_user_from_claims(db, current_user)
+    if not caller:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+
+    effective_q = (q if q else query) or ""
+    clean_q = effective_q.strip().lstrip("@").strip()
 
     if clean_q:
         term = f"%{clean_q}%"
         result = await db.execute(
-            select(User).filter(
-                (User.full_name.ilike(term)) |
-                (User.email.ilike(term)) |
-                (User.phone.ilike(term)) |
-                (User.firebase_uid.ilike(term))
-            ).limit(25)
+            select(User)
+            .filter(User.full_name.ilike(term))
+            .limit(25)
         )
     else:
         result = await db.execute(select(User).limit(25))
 
     users = result.scalars().all()
     out = []
-    seen_ids = set()
 
     for u in users:
-        seen_ids.add(u.id)
-        # Derive clean username from full_name or email
         raw_name = (u.full_name or "").strip()
-        if raw_name and raw_name.lower() not in ["user", "player", "null", "none"]:
-            username = raw_name
-        elif u.email:
-            username = u.email.split("@")[0]
+        if raw_name and raw_name.lower() not in {"user", "player", "null", "none"}:
+            display_name = raw_name
+            normalized_handle = re.sub(r"[^a-z0-9._-]+", "", raw_name.lower())
+            username = normalized_handle or f"player_{u.id}"
         else:
+            display_name = f"Player {u.id}"
             username = f"player_{u.id}"
 
-        display_name = raw_name if raw_name else (u.email.split("@")[0].capitalize() if u.email else f"Player {u.id}")
         out.append({
             "id": u.id,
             "name": display_name,
+            "full_name": display_name,
             "username": username,
-            "email": u.email,
-            "role": u.role or "Active Player",
-            "phone": u.phone or "",
-            "avatar": f"https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100",
+            "avatar": "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100",
             "is_online": True,
             "status": "Active player",
         })
@@ -104,7 +112,7 @@ async def read_users(
     current_user: dict = Depends(get_current_user)
 ):
     # Check if current user is admin
-    db_user = await get_db_user(db, current_user.get("uid"))
+    db_user = await resolve_user_from_claims(db, current_user)
     if not db_user or db_user.role != "admin":
         raise HTTPException(status_code=403, detail="Not enough permissions")
         
@@ -119,9 +127,13 @@ async def update_user_role(
     current_user: dict = Depends(get_current_user)
 ):
     # Check if current user is admin
-    admin_user = await get_db_user(db, current_user.get("uid"))
+    admin_user = await resolve_user_from_claims(db, current_user)
     if not admin_user or admin_user.role != "admin":
         raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    target_role = (role_update.role or "").strip().lower()
+    if target_role not in ("user", "owner", "admin"):
+        raise HTTPException(status_code=400, detail="Invalid role. Must be user, owner, or admin.")
         
     result = await db.execute(select(User).filter(User.id == user_id))
     db_user = result.scalar_one_or_none()
@@ -129,10 +141,18 @@ async def update_user_role(
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found")
         
-    db_user.role = role_update.role
+    db_user.role = target_role
     db.add(db_user)
     await db.commit()
     await db.refresh(db_user)
+
+    role_event = {
+        "type": "user_role_updated",
+        "user_id": db_user.id,
+        "role": target_role,
+    }
+    await ws_manager.send_to_user(db_user.id, role_event)
+    await ws_manager.broadcast_booking_update(role_event, target_user_ids=[db_user.id])
     return db_user
 
 @router.post("/fcm-token", response_model=FCMTokenSchema)
@@ -141,9 +161,7 @@ async def register_fcm_token(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    firebase_uid = current_user.get("uid")
-    result = await db.execute(select(User).filter(User.firebase_uid == firebase_uid))
-    db_user = result.scalar_one_or_none()
+    db_user = await resolve_user_from_claims(db, current_user)
     
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -170,96 +188,96 @@ async def read_user_me(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    firebase_uid = current_user.get("uid")
-    user_id = current_user.get("user_id")
-    email = current_user.get("email")
-
-    user = None
-    if user_id:
-        res = await db.execute(select(User).filter(User.id == int(user_id)))
-        user = res.scalar_one_or_none()
-    if not user and firebase_uid:
-        res = await db.execute(select(User).filter(User.firebase_uid == str(firebase_uid)))
-        user = res.scalar_one_or_none()
-    if not user and email:
-        res = await db.execute(select(User).filter(User.email == str(email).lower()))
-        user = res.scalar_one_or_none()
-
+    user = await resolve_user_from_claims(db, current_user)
     if user is None:
-        logger.warning(f"read_user_me: User not found in DB for user_id={user_id}, uid={firebase_uid}, email={email}")
+        logger.warning(
+            f"read_user_me: User not found in DB for user_id={current_user.get('user_id')}, "
+            f"uid={current_user.get('uid')}, email={current_user.get('email')}"
+        )
         raise HTTPException(status_code=404, detail="User not found")
     return user
 
 @router.post("/", response_model=UserSchema)
-async def create_user(user: UserCreate, db: AsyncSession = Depends(get_db)):
-    logger.info(f"create_user: firebase_uid={user.firebase_uid}, email={user.email}")
-    # Check if user already exists by email
-    email = user.email or f"{user.firebase_uid}@placeholder.com"
-    result = await db.execute(select(User).filter(User.email == email))
-    db_user = result.scalar_one_or_none()
-    
-    if db_user:
-        logger.info(f"create_user: User found by email={email}, updating firebase_uid to {user.firebase_uid}")
-        # If user exists by email, update their firebase_uid to sync with current login
-        db_user.firebase_uid = user.firebase_uid
-        # Ensure name is updated if it was "User" or empty
-        full_name = user.full_name or db_user.full_name or "User"
-        db_user.full_name = full_name
-        db_user.email = email
-        if user.password:
-            db_user.hashed_password = hash_password(user.password)
-        if user.phone:
-            db_user.phone = user.phone
+async def create_user(
+    user: UserCreate,
+    db: AsyncSession = Depends(get_db),
+    firebase_claims: dict = Depends(get_verified_firebase_user),
+):
+    """Register a new customer account bound strictly to an authenticated Firebase identity."""
+    token_uid = str(firebase_claims.get("uid") or firebase_claims.get("sub") or "").strip()
+    if not token_uid:
+        raise HTTPException(status_code=401, detail="Invalid Firebase identity.")
 
-        # Assign roles based on specific emails during sync
-        if email == "admin@example.com":
-            db_user.role = "admin"
-        elif email == "owner@example.com":
-            db_user.role = "owner"
-            
-        db.add(db_user)
-        await db.commit()
-        await db.refresh(db_user)
-        return db_user
-    
-    logger.info(f"create_user: Creating NEW user for firebase_uid={user.firebase_uid}")
-    user_data = user.model_dump()
-    raw_password = user_data.pop("password", None)
-    if raw_password:
-        user_data["hashed_password"] = hash_password(raw_password)
-    user_data["email"] = email
-    user_data["full_name"] = user.full_name or "User"
-    user_data["owner_status"] = "approved"
-    user_data["is_verified"] = True
-    
-    # Assign roles based on specific emails
-    if user_data.get("email") == "admin@example.com":
-        user_data["role"] = "admin"
-    elif user_data.get("email") == "owner@example.com":
-        user_data["role"] = "owner"
-    
-    new_user = User(**user_data)
+    if user.firebase_uid and user.firebase_uid.strip() != token_uid:
+        raise HTTPException(status_code=403, detail="firebase_uid does not match authenticated Firebase identity.")
+
+    token_email = firebase_claims.get("email")
+    token_phone = firebase_claims.get("phone_number")
+
+    if token_email:
+        if firebase_claims.get("email_verified") is not True:
+            raise HTTPException(status_code=403, detail="Verified Firebase email is required for registration.")
+        clean_token_email = str(token_email).strip().lower()
+        if user.email and user.email.strip() and user.email.strip().lower() != clean_token_email:
+            raise HTTPException(status_code=403, detail="Email does not match authenticated Firebase identity.")
+        effective_email = clean_token_email
+    else:
+        if not token_phone or not str(token_phone).strip():
+            raise HTTPException(status_code=403, detail="Verified Firebase email or phone identity is required.")
+        placeholder_email = f"{token_uid}@placeholder.com".lower()
+        if user.email and user.email.strip() and user.email.strip().lower() != placeholder_email:
+            raise HTTPException(status_code=403, detail="Email does not match authenticated Firebase identity.")
+        effective_email = placeholder_email
+
+    if token_phone:
+        clean_token_phone = str(token_phone).strip()
+        if user.phone and user.phone.strip() and user.phone.strip() != clean_token_phone:
+            raise HTTPException(status_code=403, detail="Phone number does not match authenticated Firebase identity.")
+        clean_phone = clean_token_phone
+    else:
+        clean_phone = user.phone.strip() if user.phone and user.phone.strip() else None
+
+    existing_uid = await db.execute(select(User).filter(User.firebase_uid == token_uid))
+    if existing_uid.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="An account with this Firebase identity is already registered.")
+
+    existing_email = await db.execute(select(User).filter(User.email == effective_email))
+    if existing_email.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="This email is already registered.")
+
+    if clean_phone:
+        existing_phone = await db.execute(select(User).filter(User.phone == clean_phone))
+        if existing_phone.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="This phone number is already registered.")
+
+    full_name = (user.full_name or firebase_claims.get("name") or "User").strip() or "User"
+    new_user = User(
+        firebase_uid=token_uid,
+        email=effective_email,
+        full_name=full_name,
+        phone=clean_phone,
+        hashed_password=None,
+        role="user",
+        owner_status="approved",
+        is_verified=True,
+        business_name=user.business_name,
+        city=user.city,
+    )
     db.add(new_user)
     await db.flush()
 
-    # Ensure new customer gets an initialized wallet
-    try:
-        wallet = Wallet(user_id=new_user.id, balance=500.0, coins=100)
-        db.add(wallet)
-    except Exception as e:
-        logger.warning(f"Wallet creation notice: {e}")
+    wallet = Wallet(user_id=new_user.id, balance=500.0, coins=100)
+    db.add(wallet)
 
     await db.commit()
     await db.refresh(new_user)
 
-    # Real-time WebSocket broadcast for new user registration
+    public_name = (new_user.full_name or "").strip() or f"Player {new_user.id}"
     await ws_manager.broadcast("community", {
         "type": "new_user_joined",
         "user": {
             "id": new_user.id,
-            "name": new_user.full_name,
-            "email": new_user.email,
-            "role": new_user.role,
+            "name": public_name,
         }
     })
 
@@ -271,14 +289,26 @@ async def update_user_me(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    firebase_uid = current_user.get("uid")
-    result = await db.execute(select(User).filter(User.firebase_uid == firebase_uid))
-    user = result.scalar_one_or_none()
+    user = await resolve_user_from_claims(db, current_user)
     
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     
     update_data = user_in.model_dump(exclude_unset=True)
+    if "email" in update_data and update_data["email"] is not None:
+        new_email = update_data["email"].strip().lower()
+        existing = await db.execute(select(User).filter(User.email == new_email, User.id != user.id))
+        if existing.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="Email is already in use.")
+        update_data["email"] = new_email
+    if "phone" in update_data and update_data["phone"] is not None:
+        new_phone = update_data["phone"].strip()
+        if new_phone:
+            existing_phone = await db.execute(select(User).filter(User.phone == new_phone, User.id != user.id))
+            if existing_phone.scalar_one_or_none():
+                raise HTTPException(status_code=409, detail="Phone number is already in use.")
+        update_data["phone"] = new_phone or None
+
     for key, value in update_data.items():
         setattr(user, key, value)
     
@@ -305,9 +335,7 @@ async def delete_user_me(
     current_user: dict = Depends(get_current_user)
 ):
     """Delete current authenticated user account."""
-    firebase_uid = current_user.get("uid")
-    result = await db.execute(select(User).filter(User.firebase_uid == firebase_uid))
-    user = result.scalar_one_or_none()
+    user = await resolve_user_from_claims(db, current_user)
     
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -322,8 +350,7 @@ async def get_user_wallet(
     current_user: dict = Depends(get_current_user)
 ):
     """Get persistent wallet balance and coins for authenticated user."""
-    firebase_uid = current_user.get("uid")
-    user = await get_db_user(db, firebase_uid)
+    user = await resolve_user_from_claims(db, current_user)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -339,37 +366,56 @@ async def get_user_wallet(
 @router.post("/wallet/add-money", response_model=WalletResponse)
 async def add_wallet_money(
     amount: float,
+    target_user_id: Optional[int] = None,
+    reason: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_current_user),
 ):
-    """Add funds to user wallet."""
-    if amount <= 0:
-        raise HTTPException(status_code=400, detail="Amount must be positive")
-    firebase_uid = current_user.get("uid")
-    user = await get_db_user(db, firebase_uid)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    """Credit user wallet only with platform administrator authorization until gateway verification is active."""
+    actor = await resolve_user_from_claims(db, current_user)
+    if not actor:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+    if actor.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Direct wallet top-up is disabled until verified payment gateway checkout is active; administrator authorization is required.",
+        )
+    if not math.isfinite(amount) or amount <= 0 or amount > 100000:
+        raise HTTPException(
+            status_code=400,
+            detail="Amount must be between 0 and 100000.",
+        )
 
-    result = await db.execute(select(Wallet).filter(Wallet.user_id == user.id))
+    recipient_id = target_user_id if target_user_id is not None else actor.id
+    if recipient_id != actor.id:
+        target_res = await db.execute(select(User).filter(User.id == recipient_id))
+        if not target_res.scalar_one_or_none():
+            raise HTTPException(status_code=404, detail="Target user not found")
+
+    result = await db.execute(select(Wallet).filter(Wallet.user_id == recipient_id))
     wallet = result.scalar_one_or_none()
     if not wallet:
-        wallet = Wallet(user_id=user.id, balance=500.0 + amount, coins=120)
+        wallet = Wallet(user_id=recipient_id, balance=500.0 + amount, coins=120)
         db.add(wallet)
     else:
         wallet.balance += amount
         db.add(wallet)
 
+    tx_title = (reason or "").strip() or "Admin Wallet Credit"
     transaction = WalletTransaction(
-        user_id=user.id,
-        title="Wallet Top-Up",
+        user_id=recipient_id,
+        title=tx_title,
         amount=amount,
-        transaction_type="credit"
+        transaction_type="credit",
     )
     db.add(transaction)
     await db.commit()
     await db.refresh(wallet)
 
-    await ws_manager.broadcast(f"user_{user.id}", {
+    wallet_event = {
         "type": "wallet_updated",
         "balance": wallet.balance,
         "coins": wallet.coins,
@@ -377,8 +423,10 @@ async def add_wallet_money(
             "title": transaction.title,
             "amount": transaction.amount,
             "type": transaction.transaction_type,
-        }
-    })
+        },
+    }
+    await ws_manager.send_to_user(recipient_id, wallet_event)
+    await ws_manager.broadcast_booking_update(wallet_event, target_user_ids=[recipient_id])
 
     return wallet
 
@@ -388,8 +436,7 @@ async def get_wallet_transactions(
     current_user: dict = Depends(get_current_user)
 ):
     """Get wallet transaction history."""
-    firebase_uid = current_user.get("uid")
-    user = await get_db_user(db, firebase_uid)
+    user = await resolve_user_from_claims(db, current_user)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -406,8 +453,7 @@ async def get_user_referral(
     current_user: dict = Depends(get_current_user)
 ):
     """Get user referral link and rewards stats."""
-    firebase_uid = current_user.get("uid")
-    user = await get_db_user(db, firebase_uid)
+    user = await resolve_user_from_claims(db, current_user)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -421,38 +467,6 @@ async def get_user_referral(
         total_referred=len(referrals),
         total_rewards=total_rewards
     )
-
-@router.post("/become-owner", response_model=UserSchema)
-async def become_venue_owner(
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
-):
-    """Upgrade authenticated user to venue owner."""
-    firebase_uid = current_user.get("uid")
-    user = await get_db_user(db, firebase_uid)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    user.role = "owner"
-    db.add(user)
-    await db.commit()
-    await db.refresh(user)
-    return user
-
-@router.post("/become-admin", response_model=UserSchema)
-async def become_admin(
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
-):
-    """Grant admin role to authenticated user for administrative access."""
-    firebase_uid = current_user.get("uid")
-    user = await get_db_user(db, firebase_uid)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    user.role = "admin"
-    db.add(user)
-    await db.commit()
-    await db.refresh(user)
-    return user
 
 
 

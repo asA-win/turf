@@ -1,7 +1,9 @@
+from datetime import datetime
 import json
 import logging
-from datetime import datetime
+import math
 from typing import List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import desc
@@ -9,64 +11,100 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
+from app.core.security import (
+    get_current_user,
+    get_optional_current_user,
+    is_sqlite_session,
+    require_db_user,
+    resolve_user_from_claims,
+    sqlite_tx_guard,
+)
+from app.core.websocket_manager import ws_manager
+from app.db.models import Tournament, TournamentMatch, TournamentRegistration, User
 from app.db.session import get_db
-from app.db.models import Tournament, TournamentRegistration, TournamentMatch, User
 from app.schemas.schemas import (
     Tournament as TournamentSchema,
-    TournamentDetail as TournamentDetailSchema,
     TournamentCreate,
-    TournamentUpdate,
-    TournamentRegistrationCreate,
-    TournamentRegistrationStatusUpdate,
-    TournamentRegistrationOut,
+    TournamentDetail as TournamentDetailSchema,
+    TournamentFixturesGenerate,
     TournamentMatchOut,
     TournamentMatchScoreUpdate,
-    TournamentFixturesGenerate,
+    TournamentRegistrationCreate,
+    TournamentRegistrationOut,
+    TournamentRegistrationStatusUpdate,
     TournamentStatsResponse,
+    TournamentUpdate,
 )
-from app.core.security import get_current_user
-from app.core.websocket_manager import ws_manager
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+_ALLOWED_TOURNAMENT_CREATE_STATUSES = {"Draft", "Open Entry", "Upcoming"}
+_ALLOWED_TOURNAMENT_STATUSES = {
+    "Draft",
+    "Open Entry",
+    "Upcoming",
+    "Ongoing (Live)",
+    "Completed",
+    "Cancelled",
+}
+_ALLOWED_REG_STATUSES = {"Pending", "Approved", "Rejected", "Cancelled"}
+_ALLOWED_FIXTURE_MATCH_STATUSES = {"scheduled", "live", "completed", "cancelled"}
+
+
+def _can_view_registration_contact(
+    reg: TournamentRegistration,
+    tournament: Tournament,
+    viewer: Optional[User],
+) -> bool:
+    if not viewer:
+        return False
+    return (
+        viewer.role == "admin"
+        or tournament.creator_id == viewer.id
+        or reg.user_id == viewer.id
+    )
+
+
+def _serialize_registration_for_viewer(
+    reg: TournamentRegistration,
+    *,
+    tournament: Tournament,
+    viewer: Optional[User],
+) -> TournamentRegistrationOut:
+    schema_obj = TournamentRegistrationOut.model_validate(reg)
+    if _can_view_registration_contact(reg, tournament, viewer):
+        return schema_obj
+    return schema_obj.model_copy(
+        update={
+            "contact_phone": None,
+            "contact_email": None,
+            "emergency_contact": None,
+        }
+    )
+
+
+def _serialize_tournament_detail_for_viewer(
+    tournament: Tournament,
+    *,
+    viewer: Optional[User],
+) -> TournamentDetailSchema:
+    for m in tournament.matches:
+        _hydrate_match_extra(m)
+    detail = TournamentDetailSchema.model_validate(tournament)
+    masked_regs = [
+        _serialize_registration_for_viewer(reg, tournament=tournament, viewer=viewer)
+        for reg in tournament.registrations
+    ]
+    return detail.model_copy(update={"registrations": masked_regs})
+
 async def get_current_user_obj(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ) -> User:
-    """Resolve and verify authenticated User database record from JWT or Firebase token."""
-    user_id = current_user.get("user_id")
-    uid = current_user.get("uid")
-    email = current_user.get("email") or current_user.get("sub")
-
-    user = None
-    if user_id:
-        res = await db.execute(select(User).filter(User.id == int(user_id)))
-        user = res.scalar_one_or_none()
-    
-    if not user and uid:
-        res = await db.execute(select(User).filter(User.firebase_uid == str(uid)))
-        user = res.scalar_one_or_none()
-
-    if not user and email:
-        res = await db.execute(select(User).filter(User.email == str(email).lower()))
-        user = res.scalar_one_or_none()
-
-    if not user:
-        # Create persistent user record if authenticated through valid provider but not yet in DB
-        user = User(
-            firebase_uid=str(uid or f"user_{datetime.utcnow().timestamp()}"),
-            email=str(email or "user@example.com").lower(),
-            full_name=current_user.get("name") or "Tournament Player",
-            role=current_user.get("role", "user"),
-            is_verified=True,
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
-
-    return user
+    """Resolve and verify authenticated User database record without auto-creating ghost users."""
+    return await require_db_user(db, current_user)
 
 
 # =====================================================================
@@ -146,9 +184,30 @@ async def create_tournament(
     Create a new tournament.
     Automatically assigns and permanently binds authenticated user's ID as creator_id.
     """
+    clean_title = (req.title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Tournament title is required.")
+    if not math.isfinite(req.prize_pool) or req.prize_pool < 0:
+        raise HTTPException(status_code=400, detail="prize_pool cannot be negative.")
+    if not math.isfinite(req.entry_fee) or req.entry_fee < 0:
+        raise HTTPException(status_code=400, detail="entry_fee cannot be negative.")
+    if req.total_teams < 2 or req.total_teams > 256:
+        raise HTTPException(status_code=400, detail="total_teams must be between 2 and 256.")
+    clean_status = (req.status or "Open Entry").strip()
+    if clean_status not in _ALLOWED_TOURNAMENT_CREATE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="Initial tournament status must be Draft, Open Entry, or Upcoming.",
+        )
+
     data = req.model_dump()
+    data["title"] = clean_title
+    data["status"] = clean_status
     start_date = data.pop("start_date", None) or datetime.utcnow()
-    organizer = data.pop("organizer_name", None) or user.full_name or "Tournament Organizer"
+    end_date = data.get("end_date")
+    if end_date is not None and end_date < start_date:
+        raise HTTPException(status_code=400, detail="end_date cannot precede start_date.")
+    organizer = (data.pop("organizer_name", None) or "").strip() or user.full_name or "Tournament Organizer"
     
     t = Tournament(
         **data,
@@ -201,8 +260,12 @@ async def create_tournament(
 # =====================================================================
 
 @router.get("/{tournament_id}", response_model=TournamentDetailSchema)
-async def get_tournament_by_id(tournament_id: int, db: AsyncSession = Depends(get_db)):
-    """Fetch complete tournament details, registered teams, and fixture matches."""
+async def get_tournament_by_id(
+    tournament_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    """Fetch complete tournament details, registered teams, and fixture matches with private registration contact redaction."""
     result = await db.execute(
         select(Tournament)
         .options(
@@ -214,9 +277,8 @@ async def get_tournament_by_id(tournament_id: int, db: AsyncSession = Depends(ge
     t = result.scalar_one_or_none()
     if not t:
         raise HTTPException(status_code=404, detail="Tournament not found")
-    for m in t.matches:
-        _hydrate_match_extra(m)
-    return t
+    viewer = await resolve_user_from_claims(db, current_user) if current_user else None
+    return _serialize_tournament_detail_for_viewer(t, viewer=viewer)
 
 
 @router.put("/{tournament_id}", response_model=TournamentDetailSchema)
@@ -247,8 +309,30 @@ async def update_tournament(
             detail="Forbidden: Only the tournament creator can edit this tournament."
         )
 
-    # Apply updates
+    # Apply validated updates
     update_data = req.model_dump(exclude_unset=True)
+    if "title" in update_data and update_data["title"] is not None:
+        clean_title = update_data["title"].strip()
+        if not clean_title:
+            raise HTTPException(status_code=400, detail="Tournament title cannot be blank.")
+        update_data["title"] = clean_title
+    if "status" in update_data and update_data["status"] is not None:
+        if update_data["status"] not in _ALLOWED_TOURNAMENT_STATUSES:
+            raise HTTPException(status_code=400, detail="Invalid tournament status.")
+    if "prize_pool" in update_data and update_data["prize_pool"] is not None:
+        if not math.isfinite(update_data["prize_pool"]) or update_data["prize_pool"] < 0:
+            raise HTTPException(status_code=400, detail="prize_pool cannot be negative.")
+    if "entry_fee" in update_data and update_data["entry_fee"] is not None:
+        if not math.isfinite(update_data["entry_fee"]) or update_data["entry_fee"] < 0:
+            raise HTTPException(status_code=400, detail="entry_fee cannot be negative.")
+    if "total_teams" in update_data and update_data["total_teams"] is not None:
+        active_count = len([r for r in t.registrations if r.status != "Cancelled"])
+        if update_data["total_teams"] < max(2, active_count) or update_data["total_teams"] > 256:
+            raise HTTPException(
+                status_code=400,
+                detail="total_teams must be between max(2, active registrations) and 256.",
+            )
+
     for field, val in update_data.items():
         if val is not None:
             setattr(t, field, val)
@@ -268,7 +352,7 @@ async def update_tournament(
         "dates": f"{t.start_date.isoformat() if t.start_date else ''}",
     })
 
-    return t
+    return _serialize_tournament_detail_for_viewer(t, viewer=user)
 
 
 @router.delete("/{tournament_id}")
@@ -339,7 +423,7 @@ async def register_team_legacy(
         req=TournamentRegistrationCreate(
             team_name=req.team_name,
             captain_name=user.full_name or "Captain",
-            contact_phone=user.phone or "+91 9876543210",
+            contact_phone=user.phone or "Not Provided",
             contact_email=user.email,
         ),
         db=db,
@@ -355,88 +439,99 @@ async def register_team_for_tournament(
     user: User = Depends(get_current_user_obj),
 ):
     """
-    Register a team for a tournament.
-    Enforces capacity limits, deadlines, and duplicate checks.
+    Register a team for a tournament atomically.
+    Enforces status, capacity limits, deadlines, and duplicate checks.
     """
-    result = await db.execute(
-        select(Tournament)
-        .options(selectinload(Tournament.registrations))
-        .filter(Tournament.id == tournament_id)
-    )
-    t = result.scalar_one_or_none()
-    if not t:
-        raise HTTPException(status_code=404, detail="Tournament not found")
-
-    # Status check
-    if t.status in ("Completed", "Cancelled"):
+    clean_team_name = (req.team_name or "").strip()
+    clean_captain = (req.captain_name or "").strip()
+    clean_phone = (req.contact_phone or "").strip()
+    if not clean_team_name or not clean_captain or not clean_phone:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Registration is closed. Tournament is {t.status}."
+            status_code=400,
+            detail="team_name, captain_name, and contact_phone are required.",
         )
 
-    # Deadline check
-    if t.registration_deadline and datetime.utcnow() > t.registration_deadline:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Registration deadline for this tournament has passed."
+    is_sqlite = is_sqlite_session(db)
+    async with sqlite_tx_guard(db, "tournaments"):
+        tourn_stmt = select(Tournament).filter(Tournament.id == tournament_id)
+        if not is_sqlite:
+            tourn_stmt = tourn_stmt.with_for_update()
+        t = (await db.execute(tourn_stmt)).scalar_one_or_none()
+        if not t:
+            raise HTTPException(status_code=404, detail="Tournament not found")
+
+        if t.status not in ("Open Entry", "Upcoming"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Registration is closed. Tournament is {t.status}.",
+            )
+
+        if t.registration_deadline and datetime.utcnow() > t.registration_deadline:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Registration deadline for this tournament has passed.",
+            )
+
+        regs = (
+            await db.execute(
+                select(TournamentRegistration).filter(
+                    TournamentRegistration.tournament_id == tournament_id
+                )
+            )
+        ).scalars().all()
+        active_regs = [r for r in regs if r.status != "Cancelled"]
+        if len(active_regs) >= t.total_teams:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This tournament has reached its maximum team capacity.",
+            )
+
+        user_duplicate = next((r for r in active_regs if r.user_id == user.id), None)
+        if user_duplicate:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"You have already registered team '{user_duplicate.team_name}' for this tournament.",
+            )
+
+        team_name_duplicate = next(
+            (r for r in active_regs if r.team_name.lower() == clean_team_name.lower()),
+            None,
         )
+        if team_name_duplicate:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"A team named '{clean_team_name}' is already registered in this tournament.",
+            )
 
-    # Capacity check (only count active approved/pending registrations)
-    active_regs = [r for r in t.registrations if r.status != "Cancelled"]
-    if len(active_regs) >= t.total_teams:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This tournament has reached its maximum team capacity."
+        players_list = req.players or []
+        players_count = max(len(players_list), 1)
+
+        new_reg = TournamentRegistration(
+            tournament_id=t.id,
+            user_id=user.id,
+            team_name=clean_team_name,
+            team_tag=req.team_tag.strip().upper() if req.team_tag else None,
+            captain_name=clean_captain,
+            contact_phone=clean_phone,
+            contact_email=req.contact_email.strip() if req.contact_email else user.email,
+            emergency_contact=req.emergency_contact,
+            jersey_color=req.jersey_color or "Neon Green",
+            skill_level=req.skill_level or "Intermediate / Club",
+            players_json=json.dumps(players_list),
+            players_count=players_count,
+            special_requests=req.special_requests,
+            status="Approved",
+            created_at=datetime.utcnow(),
         )
+        db.add(new_reg)
 
-    # Duplicate registration check for same user in same tournament
-    user_duplicate = next((r for r in active_regs if r.user_id == user.id), None)
-    if user_duplicate:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"You have already registered team '{user_duplicate.team_name}' for this tournament."
-        )
+        t.registered_teams_count = len(active_regs) + 1
+        t.updated_at = datetime.utcnow()
 
-    # Duplicate team name check
-    clean_team_name = req.team_name.strip()
-    team_name_duplicate = next((r for r in active_regs if r.team_name.lower() == clean_team_name.lower()), None)
-    if team_name_duplicate:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"A team named '{clean_team_name}' is already registered in this tournament."
-        )
+        await db.commit()
+        await db.refresh(new_reg)
+        await db.refresh(t)
 
-    players_list = req.players or []
-    players_count = max(len(players_list), 1)
-
-    new_reg = TournamentRegistration(
-        tournament_id=t.id,
-        user_id=user.id,
-        team_name=clean_team_name,
-        team_tag=req.team_tag.strip().upper() if req.team_tag else None,
-        captain_name=req.captain_name.strip(),
-        contact_phone=req.contact_phone.strip(),
-        contact_email=req.contact_email.strip() if req.contact_email else user.email,
-        emergency_contact=req.emergency_contact,
-        jersey_color=req.jersey_color or "Neon Green",
-        skill_level=req.skill_level or "Intermediate / Club",
-        players_json=json.dumps(players_list),
-        players_count=players_count,
-        special_requests=req.special_requests,
-        status="Approved", # Default approved so team immediately qualifies
-        created_at=datetime.utcnow(),
-    )
-    db.add(new_reg)
-
-    # Update registered team count
-    t.registered_teams_count = len(active_regs) + 1
-    t.updated_at = datetime.utcnow()
-
-    await db.commit()
-    await db.refresh(new_reg)
-    await db.refresh(t)
-
-    # Real-time WebSocket Broadcast
     await ws_manager.broadcast("tournaments", {
         "type": "tournament_registered",
         "tournament_id": t.id,
@@ -449,14 +544,28 @@ async def register_team_for_tournament(
 
 
 @router.get("/{tournament_id}/registrations", response_model=List[TournamentRegistrationOut])
-async def get_tournament_registrations(tournament_id: int, db: AsyncSession = Depends(get_db)):
-    """Get all registered teams for a tournament."""
+async def get_tournament_registrations(
+    tournament_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    """Get registered teams for a tournament, redacting captain/player contact info from unauthorized viewers."""
+    tourn_res = await db.execute(select(Tournament).filter(Tournament.id == tournament_id))
+    t = tourn_res.scalar_one_or_none()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+
     res = await db.execute(
         select(TournamentRegistration)
         .filter(TournamentRegistration.tournament_id == tournament_id)
         .order_by(TournamentRegistration.created_at)
     )
-    return res.scalars().all()
+    regs = res.scalars().all()
+    viewer = await resolve_user_from_claims(db, current_user) if current_user else None
+    return [
+        _serialize_registration_for_viewer(reg, tournament=t, viewer=viewer)
+        for reg in regs
+    ]
 
 
 @router.put("/{tournament_id}/registrations/{registration_id}/status", response_model=TournamentRegistrationOut)
@@ -471,44 +580,71 @@ async def update_registration_status(
     Approve or reject a team registration.
     CRITICAL OWNERSHIP RULE: Only the tournament creator can approve or reject registrations.
     """
-    tourn_res = await db.execute(select(Tournament).filter(Tournament.id == tournament_id))
-    t = tourn_res.scalar_one_or_none()
-    if not t:
-        raise HTTPException(status_code=404, detail="Tournament not found")
-
-    if t.creator_id != user.id and user.role != "admin":
+    clean_status = (req.status or "").strip()
+    if clean_status not in _ALLOWED_REG_STATUSES:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Only the tournament creator can approve or reject registrations."
+            status_code=400,
+            detail="Invalid registration status. Must be Pending, Approved, Rejected, or Cancelled.",
         )
 
-    reg_res = await db.execute(
-        select(TournamentRegistration).filter(
-            TournamentRegistration.id == registration_id,
-            TournamentRegistration.tournament_id == tournament_id,
-        )
-    )
-    reg = reg_res.scalar_one_or_none()
-    if not reg:
-        raise HTTPException(status_code=404, detail="Registration not found")
+    is_sqlite = is_sqlite_session(db)
+    async with sqlite_tx_guard(db, "tournaments"):
+        tourn_stmt = select(Tournament).filter(Tournament.id == tournament_id)
+        if not is_sqlite:
+            tourn_stmt = tourn_stmt.with_for_update()
+        t = (await db.execute(tourn_stmt)).scalar_one_or_none()
+        if not t:
+            raise HTTPException(status_code=404, detail="Tournament not found")
 
-    prev_status = reg.status
-    reg.status = req.status
+        if t.creator_id != user.id and user.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Only the tournament creator can approve or reject registrations.",
+            )
 
-    # Recalculate count of approved teams
-    all_regs_res = await db.execute(
-        select(TournamentRegistration).filter(
-            TournamentRegistration.tournament_id == tournament_id,
-            TournamentRegistration.status == "Approved"
-        )
-    )
-    t.registered_teams_count = len(all_regs_res.scalars().all())
-    t.updated_at = datetime.utcnow()
+        reg = (
+            await db.execute(
+                select(TournamentRegistration).filter(
+                    TournamentRegistration.id == registration_id,
+                    TournamentRegistration.tournament_id == tournament_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not reg:
+            raise HTTPException(status_code=404, detail="Registration not found")
 
-    await db.commit()
-    await db.refresh(reg)
+        approved_regs = (
+            await db.execute(
+                select(TournamentRegistration).filter(
+                    TournamentRegistration.tournament_id == tournament_id,
+                    TournamentRegistration.status == "Approved",
+                )
+            )
+        ).scalars().all()
 
-    # Real-time WebSocket Broadcast
+        if clean_status == "Approved" and reg.status != "Approved":
+            if len(approved_regs) >= t.total_teams:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot approve registration: tournament has reached maximum team capacity.",
+                )
+
+        reg.status = clean_status
+
+        all_approved = (
+            await db.execute(
+                select(TournamentRegistration).filter(
+                    TournamentRegistration.tournament_id == tournament_id,
+                    TournamentRegistration.status == "Approved",
+                )
+            )
+        ).scalars().all()
+        t.registered_teams_count = len(all_approved)
+        t.updated_at = datetime.utcnow()
+
+        await db.commit()
+        await db.refresh(reg)
+
     await ws_manager.broadcast("tournaments", {
         "type": "tournament_registration_status_changed",
         "tournament_id": tournament_id,
@@ -531,42 +667,59 @@ async def cancel_registration(
     Cancel a team's registration.
     Allowed by the team registrant OR the tournament creator.
     """
-    tourn_res = await db.execute(select(Tournament).filter(Tournament.id == tournament_id))
-    t = tourn_res.scalar_one_or_none()
-    if not t:
-        raise HTTPException(status_code=404, detail="Tournament not found")
+    is_sqlite = is_sqlite_session(db)
+    async with sqlite_tx_guard(db, "tournaments"):
+        tourn_stmt = select(Tournament).filter(Tournament.id == tournament_id)
+        if not is_sqlite:
+            tourn_stmt = tourn_stmt.with_for_update()
+        t = (await db.execute(tourn_stmt)).scalar_one_or_none()
+        if not t:
+            raise HTTPException(status_code=404, detail="Tournament not found")
 
-    reg_res = await db.execute(
-        select(TournamentRegistration).filter(
-            TournamentRegistration.id == registration_id,
-            TournamentRegistration.tournament_id == tournament_id,
-        )
-    )
-    reg = reg_res.scalar_one_or_none()
-    if not reg:
-        raise HTTPException(status_code=404, detail="Registration not found")
+        reg = (
+            await db.execute(
+                select(TournamentRegistration).filter(
+                    TournamentRegistration.id == registration_id,
+                    TournamentRegistration.tournament_id == tournament_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not reg:
+            raise HTTPException(status_code=404, detail="Registration not found")
 
-    # Authorize: either the user who created this registration OR the tournament creator
-    is_registrant = (reg.user_id == user.id)
-    is_creator = (t.creator_id == user.id or user.role == "admin")
-    if not (is_registrant or is_creator):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: You are not authorized to cancel this registration."
-        )
+        is_registrant = (reg.user_id == user.id)
+        is_creator = (t.creator_id == user.id or user.role == "admin")
+        if not (is_registrant or is_creator):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You are not authorized to cancel this registration.",
+            )
 
-    # Status check: cannot cancel if tournament is already ongoing or completed
-    if t.status in ("Ongoing (Live)", "Completed"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot cancel registration once the tournament is {t.status}."
-        )
+        if t.status in ("Ongoing (Live)", "Completed"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot cancel registration once the tournament is {t.status}.",
+            )
 
-    reg.status = "Cancelled"
-    t.registered_teams_count = max(0, t.registered_teams_count - 1)
-    t.updated_at = datetime.utcnow()
+        if reg.status == "Cancelled":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Registration is already cancelled.",
+            )
 
-    await db.commit()
+        reg.status = "Cancelled"
+        remaining_active = (
+            await db.execute(
+                select(TournamentRegistration).filter(
+                    TournamentRegistration.tournament_id == tournament_id,
+                    TournamentRegistration.status != "Cancelled",
+                )
+            )
+        ).scalars().all()
+        t.registered_teams_count = len(remaining_active)
+        t.updated_at = datetime.utcnow()
+
+        await db.commit()
 
     # Real-time WebSocket Broadcast
     await ws_manager.broadcast("tournaments", {
@@ -1540,9 +1693,15 @@ async def update_match_score(
     if not m:
         raise HTTPException(status_code=404, detail="Match fixture not found")
 
+    if req.team_a_score < 0 or req.team_b_score < 0:
+        raise HTTPException(status_code=400, detail="Match scores cannot be negative.")
+    next_status = (req.status or "completed").strip().lower()
+    if next_status not in _ALLOWED_FIXTURE_MATCH_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid fixture match status.")
+
     m.team_a_score = req.team_a_score
     m.team_b_score = req.team_b_score
-    m.status = req.status or "completed"
+    m.status = next_status
 
     # Store MVP, events, and text notes in notes field as structured JSON
     parsed_notes = {}

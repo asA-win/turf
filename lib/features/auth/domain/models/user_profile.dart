@@ -11,6 +11,8 @@ class UserProfile {
   @JsonKey(name: 'full_name')
   final String? fullName;
   final String? role;
+  @JsonKey(name: 'owner_status')
+  final String? ownerStatus;
   final String? phone;
 
   UserProfile({
@@ -19,6 +21,7 @@ class UserProfile {
     this.email,
     this.fullName,
     this.role,
+    this.ownerStatus,
     this.phone,
   });
 

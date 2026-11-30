@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_navigation.dart';
 
 class OtpVerificationScreen extends ConsumerStatefulWidget {
   final String phoneNumber;
@@ -32,19 +33,34 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
   bool _isVerifying = false;
   String? _deliveredOtp;
   String? _verificationId;
+  bool _isFirebase = false;
 
   @override
   void initState() {
     super.initState();
-    _deliveredOtp = widget.initialOtp ?? '123456';
+    _deliveredOtp = widget.initialOtp;
     _verificationId = widget.verificationId;
+    _isFirebase = widget.isFirebase;
     _startCountdown();
-    // Auto-trigger OTP send on screen entry if not already supplied
+    // Auto-trigger OTP send on screen entry only if neither OTP nor Firebase verificationId was supplied
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (widget.initialOtp == null && _verificationId == null) {
+      if (widget.initialOtp == null && _verificationId == null && !_isFirebase) {
         final res = await ref.read(authControllerProvider.notifier).sendOtpUnified(widget.phoneNumber);
-        if (mounted) {
+        if (!mounted) return;
+        if (res['success'] == true) {
+          if (res['autoVerified'] == true) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('✅ Phone verified automatically!'),
+                backgroundColor: AppTheme.primaryGreen,
+                duration: Duration(seconds: 2),
+              ),
+            );
+            await navigateForAuthenticatedUser(context, ref);
+            return;
+          }
           setState(() {
+            _isFirebase = res['method'] == 'firebase_sms';
             if (res['verificationId'] != null) {
               _verificationId = res['verificationId'].toString();
             }
@@ -52,6 +68,13 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
               _deliveredOtp = res['otp'].toString();
             }
           });
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(res['error']?.toString() ?? 'Failed to send OTP. Please try again.'),
+              backgroundColor: AppTheme.errorRed,
+            ),
+          );
         }
       }
     });
@@ -80,22 +103,42 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
   }
 
   void _resendOtp() async {
-    _startCountdown();
     final res = await ref.read(authControllerProvider.notifier).sendOtpUnified(widget.phoneNumber);
     if (!mounted) return;
+    if (res['success'] != true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res['error']?.toString() ?? 'Failed to resend OTP. Please try again.'),
+          backgroundColor: AppTheme.errorRed,
+          duration: const Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+    _startCountdown();
+    if (res['autoVerified'] == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('✅ Phone verified automatically!'),
+          backgroundColor: AppTheme.primaryGreen,
+          duration: Duration(seconds: 2),
+        ),
+      );
+      await navigateForAuthenticatedUser(context, ref);
+      return;
+    }
     final isFb = res['method'] == 'firebase_sms';
-    if (res['verificationId'] != null) {
-      _verificationId = res['verificationId'].toString();
-    }
-    if (res['otp'] != null) {
-      setState(() => _deliveredOtp = res['otp'].toString());
-    }
+    setState(() {
+      _isFirebase = isFb;
+      _verificationId = res['verificationId']?.toString();
+      _deliveredOtp = res['otp']?.toString();
+    });
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          isFb 
+          isFb
               ? '📲 SMS sent to ${widget.phoneNumber} via Firebase'
-              : '⚡ Real-time OTP sent to ${widget.phoneNumber}',
+              : '📲 Verification code sent to ${widget.phoneNumber}',
         ),
         backgroundColor: AppTheme.primaryGreen,
         duration: const Duration(seconds: 3),
@@ -104,8 +147,8 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
   }
 
   void _autofillCode() {
-    final code = _deliveredOtp ?? '123456';
-    if (code.length >= 6) {
+    final code = _deliveredOtp;
+    if (code != null && code.length >= 6) {
       for (int i = 0; i < 6; i++) {
         _otpDigits[i] = code[i];
       }
@@ -122,25 +165,31 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
       widget.phoneNumber,
       code,
       verificationId: _verificationId,
+      isFirebase: _isFirebase,
     );
 
     if (!mounted) return;
     setState(() => _isVerifying = false);
 
     if (verified) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('✅ Phone verified successfully!'),
-          backgroundColor: AppTheme.primaryGreen,
-          duration: Duration(seconds: 1),
-        ),
-      );
-      if (!mounted) return;
-      context.go('/home');
+      final navigated = await navigateForAuthenticatedUser(context, ref);
+      if (navigated && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('✅ Phone verified successfully!'),
+            backgroundColor: AppTheme.primaryGreen,
+            duration: Duration(seconds: 1),
+          ),
+        );
+      }
     } else {
+      final errState = ref.read(authControllerProvider);
+      final errMsg = errState.hasError
+          ? errState.error.toString()
+          : '❌ Invalid or expired code. Please enter valid OTP.';
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('❌ Invalid or expired code. Please enter valid OTP.'),
+        SnackBar(
+          content: Text(errMsg),
           backgroundColor: AppTheme.errorRed,
         ),
       );
@@ -186,6 +235,7 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(authControllerProvider);
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
       appBar: AppBar(

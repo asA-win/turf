@@ -1,11 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy import case, desc, func, update
+import asyncio
+from contextlib import asynccontextmanager
+import weakref
 from datetime import datetime, timedelta
-import random
+import hashlib
+import hmac
 import logging
 import os
 import re
+import secrets
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -20,14 +26,323 @@ from app.schemas.schemas import (
     ForgotPasswordRequest, ResetPasswordRequest, ChangePasswordRequest,
     AuthTokenResponse, User as UserSchema, RegisterOwnerRequest, RegisterUserRequest
 )
+from app.core.config import settings
 from app.core.security import (
-    hash_password, verify_password, create_access_token, get_current_user
+    hash_password, verify_password, needs_rehash, create_access_token,
+    get_current_user, require_db_user, resolve_user_from_claims
 )
 from app.core.websocket_manager import ws_manager
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_OTP_TTL_MINUTES = 5
+_OTP_MAX_ATTEMPTS = 5
+_OTP_LOCKOUT_MINUTES = 15
+_OTP_SEND_COOLDOWN_SECONDS = 60
+_PRODUCTION_ENVS = {"production", "prod", "staging"}
+_SQLITE_OTP_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sqlite_otp_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _SQLITE_OTP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SQLITE_OTP_LOCKS[loop] = lock
+    return lock
+
+
+def _is_sqlite_session(db: AsyncSession) -> bool:
+    try:
+        bind = db.get_bind()
+        return bind is not None and bind.dialect.name == "sqlite"
+    except Exception:
+        return False
+
+
+@asynccontextmanager
+async def _sqlite_critical_section(db: AsyncSession):
+    if _is_sqlite_session(db):
+        async with _get_sqlite_otp_lock():
+            yield
+    else:
+        yield
+
+
+def _is_production_runtime() -> bool:
+    env = (os.getenv("ENVIRONMENT") or settings.ENVIRONMENT or "development").strip().lower()
+    return env in _PRODUCTION_ENVS
+
+
+def _is_dev_otp_allowed() -> bool:
+    if _is_production_runtime():
+        return False
+    return os.getenv("ALLOW_DEV_OTP", "false").strip().lower() in ("true", "1", "yes")
+
+
+def _has_sms_gateway_configured() -> bool:
+    has_twilio = all(
+        os.getenv(k) for k in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER")
+    )
+    has_fast2sms = bool(os.getenv("FAST2SMS_API_KEY"))
+    return has_twilio or has_fast2sms
+
+
+def _normalize_otp_identifier(raw_identifier: str) -> tuple[str, bool]:
+    identifier = (raw_identifier or "").strip()
+    if not identifier:
+        raise HTTPException(status_code=400, detail="Phone number or email is required")
+
+    if "@" in identifier:
+        clean_email = identifier.lower()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+            raise HTTPException(status_code=400, detail="Please enter a valid email address")
+        return clean_email, True
+
+    digits = re.sub(r"[^0-9]", "", identifier)
+    if len(digits) < 8 or len(digits) > 15:
+        raise HTTPException(status_code=400, detail="Please enter a valid phone number (8 to 15 digits)")
+    clean_phone = (
+        f"+{digits}"
+        if identifier.startswith("+") or len(digits) > 10
+        else f"+91{digits}" if len(digits) == 10 else f"+{digits}"
+    )
+    return clean_phone, False
+
+
+def _generate_otp_code() -> str:
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def _hash_otp_code(clean_identifier: str, purpose: str, code: str) -> str:
+    key = (settings.SECRET_KEY or os.getenv("SECRET_KEY") or "").encode("utf-8")
+    msg = f"{purpose}:{clean_identifier}:{code}".encode("utf-8")
+    return "hmac-sha256$" + hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _verify_otp_digest(stored_digest: str, clean_identifier: str, purpose: str, submitted_code: str) -> bool:
+    if not stored_digest or not stored_digest.startswith("hmac-sha256$"):
+        return False
+    expected = _hash_otp_code(clean_identifier, purpose, submitted_code)
+    return hmac.compare_digest(stored_digest, expected)
+
+
+async def _find_user_by_identifier(
+    db: AsyncSession, clean_identifier: str, raw_identifier: str, is_email: bool
+) -> Optional[User]:
+    if is_email:
+        res = await db.execute(select(User).filter(User.email == clean_identifier))
+        return res.scalar_one_or_none()
+    res = await db.execute(
+        select(User).filter(
+            (User.phone == clean_identifier)
+            | (User.phone == raw_identifier)
+            | (func.replace(User.phone, " ", "") == clean_identifier)
+        )
+    )
+    return res.scalar_one_or_none()
+
+
+async def _ensure_not_locked(
+    db: AsyncSession, clean_identifier: str, raw_identifier: str, purpose: str, now: datetime
+) -> None:
+    locked_q = await db.execute(
+        select(OTPCode)
+        .filter(
+            (OTPCode.identifier == clean_identifier) | (OTPCode.identifier == raw_identifier),
+            OTPCode.purpose == purpose,
+            OTPCode.locked_until != None,
+            OTPCode.locked_until > now,
+        )
+        .order_by(desc(OTPCode.locked_until))
+        .limit(1)
+    )
+    if locked_q.scalar_one_or_none():
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed verification attempts. Please wait before trying again.",
+        )
+
+
+async def _check_send_rate_limit(
+    db: AsyncSession, clean_identifier: str, raw_identifier: str, purpose: str, now: datetime
+) -> None:
+    await _ensure_not_locked(db, clean_identifier, raw_identifier, purpose, now)
+    cooldown_cutoff = now - timedelta(seconds=_OTP_SEND_COOLDOWN_SECONDS)
+    recent_q = await db.execute(
+        select(OTPCode)
+        .filter(
+            (OTPCode.identifier == clean_identifier) | (OTPCode.identifier == raw_identifier),
+            OTPCode.purpose == purpose,
+            OTPCode.created_at >= cooldown_cutoff,
+        )
+        .limit(1)
+    )
+    if recent_q.scalar_one_or_none():
+        raise HTTPException(
+            status_code=429,
+            detail="Please wait 60 seconds before requesting another verification code.",
+        )
+
+
+async def _issue_otp_challenge_tx(
+    db: AsyncSession, clean_identifier: str, raw_identifier: str, purpose: str, now: datetime
+) -> tuple[OTPCode, str]:
+    await db.execute(
+        update(OTPCode)
+        .where(
+            (OTPCode.identifier == clean_identifier) | (OTPCode.identifier == raw_identifier),
+            OTPCode.purpose == purpose,
+            OTPCode.is_used == False,
+        )
+        .values(is_used=True)
+    )
+
+    code = _generate_otp_code()
+    otp_record = OTPCode(
+        identifier=clean_identifier,
+        code=_hash_otp_code(clean_identifier, purpose, code),
+        purpose=purpose,
+        attempts=0,
+        locked_until=None,
+        created_at=now,
+        expires_at=now + timedelta(minutes=_OTP_TTL_MINUTES),
+        is_used=False,
+    )
+    db.add(otp_record)
+    await db.commit()
+    await db.refresh(otp_record)
+    return otp_record, code
+
+
+async def _issue_otp_challenge(
+    db: AsyncSession, clean_identifier: str, raw_identifier: str, purpose: str, now: datetime
+) -> tuple[OTPCode, str]:
+    if _is_sqlite_session(db):
+        async with _get_sqlite_otp_lock():
+            return await _issue_otp_challenge_tx(db, clean_identifier, raw_identifier, purpose, now)
+    return await _issue_otp_challenge_tx(db, clean_identifier, raw_identifier, purpose, now)
+
+
+async def _verify_otp_challenge_tx(
+    db: AsyncSession,
+    clean_identifier: str,
+    raw_identifier: str,
+    purpose: str,
+    submitted_code: str,
+    now: datetime,
+    is_sqlite: bool,
+) -> OTPCode:
+    await _ensure_not_locked(db, clean_identifier, raw_identifier, purpose, now)
+
+    stmt = (
+        select(OTPCode)
+        .filter(
+            (OTPCode.identifier == clean_identifier) | (OTPCode.identifier == raw_identifier),
+            OTPCode.purpose == purpose,
+            OTPCode.is_used == False,
+        )
+        .order_by(desc(OTPCode.created_at), desc(OTPCode.id))
+        .limit(1)
+    )
+    if not is_sqlite:
+        stmt = stmt.with_for_update()
+
+    result = await db.execute(stmt)
+    otp_record = result.scalar_one_or_none()
+
+    if not otp_record or otp_record.expires_at < now:
+        if otp_record and otp_record.expires_at < now:
+            await db.execute(
+                update(OTPCode)
+                .where(OTPCode.id == otp_record.id, OTPCode.is_used == False)
+                .values(is_used=True)
+            )
+            await db.commit()
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+
+    if (otp_record.locked_until and otp_record.locked_until > now) or (otp_record.attempts or 0) >= _OTP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed verification attempts. Please wait before trying again.",
+        )
+
+    if not _verify_otp_digest(otp_record.code, clean_identifier, purpose, submitted_code):
+        next_attempts = func.coalesce(OTPCode.attempts, 0) + 1
+        lock_ts = now + timedelta(minutes=_OTP_LOCKOUT_MINUTES)
+        inc_stmt = (
+            update(OTPCode)
+            .where(
+                OTPCode.id == otp_record.id,
+                OTPCode.is_used == False,
+                func.coalesce(OTPCode.attempts, 0) < _OTP_MAX_ATTEMPTS,
+            )
+            .values(
+                attempts=next_attempts,
+                locked_until=case(
+                    (next_attempts >= _OTP_MAX_ATTEMPTS, lock_ts),
+                    else_=OTPCode.locked_until,
+                ),
+                is_used=case(
+                    (next_attempts >= _OTP_MAX_ATTEMPTS, True),
+                    else_=OTPCode.is_used,
+                ),
+            )
+            .returning(OTPCode.attempts, OTPCode.locked_until)
+        )
+        inc_row = (await db.execute(inc_stmt)).first()
+        await db.commit()
+        if inc_row is None:
+            await _ensure_not_locked(db, clean_identifier, raw_identifier, purpose, now)
+            raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+        if (inc_row[0] or 0) >= _OTP_MAX_ATTEMPTS:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect verification attempts. Please try again in 15 minutes.",
+            )
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+
+    redeem_stmt = (
+        update(OTPCode)
+        .where(
+            OTPCode.id == otp_record.id,
+            OTPCode.is_used == False,
+            OTPCode.expires_at >= now,
+            func.coalesce(OTPCode.attempts, 0) < _OTP_MAX_ATTEMPTS,
+            (OTPCode.locked_until == None) | (OTPCode.locked_until <= now),
+        )
+        .values(is_used=True)
+    )
+    redeem_res = await db.execute(redeem_stmt)
+    await db.commit()
+    if redeem_res.rowcount != 1:
+        await _ensure_not_locked(db, clean_identifier, raw_identifier, purpose, now)
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+    await db.refresh(otp_record)
+    return otp_record
+
+
+async def _verify_otp_challenge(
+    db: AsyncSession,
+    clean_identifier: str,
+    raw_identifier: str,
+    purpose: str,
+    submitted_code: str,
+    now: datetime,
+) -> OTPCode:
+    is_sqlite = _is_sqlite_session(db)
+    if is_sqlite:
+        async with _get_sqlite_otp_lock():
+            return await _verify_otp_challenge_tx(
+                db, clean_identifier, raw_identifier, purpose, submitted_code, now, is_sqlite=True
+            )
+    return await _verify_otp_challenge_tx(
+        db, clean_identifier, raw_identifier, purpose, submitted_code, now, is_sqlite=False
+    )
 
 async def dispatch_sms_to_phone(phone_number: str, otp_code: str) -> tuple[bool, str, Optional[str]]:
     """
@@ -36,7 +351,7 @@ async def dispatch_sms_to_phone(phone_number: str, otp_code: str) -> tuple[bool,
     2. Fast2SMS API (if FAST2SMS_API_KEY is set)
     Returns: (success: bool, gateway_name: str, error_detail: Optional[str])
     """
-    msg = f"Your Turf verification code is: {otp_code}. Valid for 10 minutes. Do not share this code."
+    msg = f"Your Turf verification code is: {otp_code}. Valid for {_OTP_TTL_MINUTES} minutes. Do not share this code."
     
     # 1. Twilio Gateway
     twilio_sid = os.getenv("TWILIO_ACCOUNT_SID")
@@ -118,10 +433,9 @@ async def dispatch_sms_to_phone(phone_number: str, otp_code: str) -> tuple[bool,
             logger.error(f"[SMS FAST2SMS ERROR] Failed sending to {phone_number}: {e}")
             return False, "fast2sms", str(e)
 
-    # Check dev/staging mode flag
-    allow_dev = os.getenv("ALLOW_DEV_OTP", "false").lower() in ("true", "1", "yes") or os.getenv("ENVIRONMENT") == "development"
-    if allow_dev:
-        logger.info(f"[DEV MODE SMS LOG] Verification code for {phone_number}: {otp_code} (No external SMS gateway configured)")
+    # Check explicit non-production dev flag
+    if _is_dev_otp_allowed():
+        logger.info(f"[DEV MODE SMS LOG] Verification code generated for {phone_number} (No external SMS gateway configured)")
         return True, "dev_mode", None
 
     return False, "none", "SMS provider credentials not configured. Please set TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_PHONE_NUMBER or FAST2SMS_API_KEY on the server."
@@ -129,176 +443,100 @@ async def dispatch_sms_to_phone(phone_number: str, otp_code: str) -> tuple[bool,
 @router.post("/send-otp")
 async def send_otp(request: SendOTPRequest, db: AsyncSession = Depends(get_db)):
     """Generate, record, and dispatch a 6-digit real-time verification code."""
-    identifier = request.identifier.strip()
-    if not identifier:
-        raise HTTPException(status_code=400, detail="Phone number or email is required")
+    raw_identifier = request.identifier.strip()
+    clean_identifier, is_email = _normalize_otp_identifier(raw_identifier)
 
-    is_email = "@" in identifier
     if is_email:
-        clean_identifier = identifier.lower()
-        if not re.match(r"[^@]+@[^@]+\.[^@]+", clean_identifier):
-            raise HTTPException(status_code=400, detail="Please enter a valid email address")
-    else:
-        digits = re.sub(r"[^0-9]", "", identifier)
-        if len(digits) < 8 or len(digits) > 15:
-            raise HTTPException(status_code=400, detail="Please enter a valid phone number (8 to 15 digits)")
-        clean_identifier = f"+{digits}" if identifier.startswith("+") or len(digits) > 10 else f"+91{digits}" if len(digits) == 10 else f"+{digits}"
-
-    # Rate limiting: check if an OTP was sent to this identifier in the last 60 seconds
-    sixty_seconds_ago = datetime.utcnow() - timedelta(seconds=60)
-    recent_query = await db.execute(
-        select(OTPCode).filter(
-            (OTPCode.identifier == clean_identifier) | (OTPCode.identifier == identifier),
-            OTPCode.created_at >= sixty_seconds_ago
+        raise HTTPException(
+            status_code=503,
+            detail="Email OTP delivery is not available because no email provider is configured.",
         )
-    )
-    if recent_query.scalar_one_or_none():
-        raise HTTPException(status_code=429, detail="Please wait 60 seconds before requesting another verification code.")
 
-    # Invalidate previous unused codes for this identifier
-    prev_codes = await db.execute(
-        select(OTPCode).filter(
-            (OTPCode.identifier == identifier) | (OTPCode.identifier == clean_identifier),
-            OTPCode.is_used == False
+    if not _has_sms_gateway_configured() and not _is_dev_otp_allowed():
+        raise HTTPException(
+            status_code=503,
+            detail="SMS delivery provider is not configured on the server.",
         )
-    )
-    for prev in prev_codes.scalars().all():
-        prev.is_used = True
-        db.add(prev)
 
-    # Cryptographically secure random 6-digit code
-    code = f"{random.SystemRandom().randint(100000, 999999)}"
-    expires_at = datetime.utcnow() + timedelta(minutes=10)
+    now = datetime.utcnow()
+    await _check_send_rate_limit(db, clean_identifier, raw_identifier, "login", now)
+    otp_record, code = await _issue_otp_challenge(db, clean_identifier, raw_identifier, "login", now)
 
-    otp_record = OTPCode(
-        identifier=clean_identifier,
-        code=code,
-        expires_at=expires_at,
-        is_used=False
-    )
-    db.add(otp_record)
-    await db.commit()
+    sms_sent, gateway, err_msg = await dispatch_sms_to_phone(clean_identifier, code)
+    if not sms_sent:
+        otp_record.is_used = True
+        db.add(otp_record)
+        await db.commit()
+        status_code = 503 if gateway == "none" else 502
+        raise HTTPException(status_code=status_code, detail=f"Failed to send SMS: {err_msg}")
 
-    # Dispatch SMS if phone
-    if not is_email:
-        sms_sent, gateway, err_msg = await dispatch_sms_to_phone(clean_identifier, code)
-        if not sms_sent:
-            # Mark the unused code as used to prevent orphaned record
-            otp_record.is_used = True
-            await db.commit()
-            raise HTTPException(status_code=502, detail=f"Failed to send SMS: {err_msg}")
-
-        # Check if in dev mode
-        if gateway == "dev_mode":
-            return {
-                "success": True,
-                "message": f"Verification code generated (Dev Mode): {code}",
-                "dev_mode": True,
-                "otp": code,
-                "phone": clean_identifier,
-                "expires_in": 600
-            }
-
+    if gateway == "dev_mode" and _is_dev_otp_allowed():
         return {
             "success": True,
-            "message": f"Verification code sent via SMS to {clean_identifier}",
-            "gateway": gateway,
+            "message": "Verification code generated (Dev Mode).",
+            "dev_mode": True,
+            "otp": code,
             "phone": clean_identifier,
-            "expires_in": 600
+            "expires_in": _OTP_TTL_MINUTES * 60,
         }
 
     return {
         "success": True,
-        "message": f"Verification code sent to {clean_identifier}",
+        "message": f"Verification code sent via SMS to {clean_identifier}",
+        "gateway": gateway,
         "phone": clean_identifier,
-        "expires_in": 600,
-        "otp": code if (os.getenv("ALLOW_DEV_OTP", "false").lower() in ("true", "1") or os.getenv("ENVIRONMENT") == "development") else None
+        "expires_in": _OTP_TTL_MINUTES * 60,
     }
 
 @router.post("/verify-otp", response_model=AuthTokenResponse)
 async def verify_otp(request: VerifyOTPRequest, db: AsyncSession = Depends(get_db)):
     """Verify submitted OTP code and authenticate or automatically register user."""
-    identifier = request.identifier.strip()
+    raw_identifier = request.identifier.strip()
+    clean_identifier, is_email = _normalize_otp_identifier(raw_identifier)
     code = request.code.strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="Verification code is required")
 
-    is_email = "@" in identifier
-    if is_email:
-        clean_identifier = identifier.lower()
-    else:
-        digits = re.sub(r"[^0-9]", "", identifier)
-        clean_identifier = f"+{digits}" if identifier.startswith("+") or len(digits) > 10 else f"+91{digits}" if len(digits) == 10 else f"+{digits}"
-
-    # Query active code
-    result = await db.execute(
-        select(OTPCode).filter(
-            (OTPCode.identifier == identifier) | (OTPCode.identifier == clean_identifier),
-            OTPCode.code == code,
-            OTPCode.is_used == False,
-            OTPCode.expires_at >= datetime.utcnow()
+    now = datetime.utcnow()
+    is_sqlite = _is_sqlite_session(db)
+    async with _sqlite_critical_section(db):
+        await _verify_otp_challenge_tx(
+            db, clean_identifier, raw_identifier, "login", code, now, is_sqlite=is_sqlite
         )
-    )
-    otp_record = result.scalar_one_or_none()
 
-    # Test code bypass ONLY permitted if explicit dev flag is active
-    allow_dev = os.getenv("ALLOW_DEV_OTP", "false").lower() in ("true", "1", "yes") or os.getenv("ENVIRONMENT") == "development"
-    is_valid_test = allow_dev and (code in ["123456", "1234"])
+        user = await _find_user_by_identifier(db, clean_identifier, raw_identifier, is_email)
 
-    if not otp_record and not is_valid_test:
-        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+        if not user:
+            clean_id = clean_identifier.replace("+", "").replace("@", "_").replace(".", "_")
+            firebase_uid = f"usr_{clean_id}"
+            email = clean_identifier if is_email else f"{clean_id}@turfapp.com"
 
-    if otp_record:
-        otp_record.is_used = True
-        db.add(otp_record)
-
-    # Find or create user
-    if is_email:
-        user_query = await db.execute(select(User).filter(User.email == clean_identifier))
-    else:
-        user_query = await db.execute(select(User).filter(
-            (User.phone == identifier) | (User.phone == clean_identifier)
-        ))
-    
-    user = user_query.scalar_one_or_none()
-
-    if not user:
-        clean_id = clean_identifier.replace("+", "").replace("@", "_").replace(".", "_")
-        firebase_uid = f"usr_{clean_id}"
-        email = clean_identifier if is_email else f"{clean_id}@turfapp.com"
-        
-        user_role = (request.role or "user").strip().lower()
-        if user_role not in ["user", "owner"]:
+            # OTP signup always creates a standard customer account (owner onboarding uses /auth/register-owner)
             user_role = "user"
-
-        if user_role == "owner":
-            full_name = f"Owner {clean_id[-4:]}" if len(clean_id) >= 4 else "Turf Partner"
-            owner_status = "pending"
-        else:
-            full_name = f"User {clean_id[-4:]}" if len(clean_id) >= 4 else "Turf Player"
             owner_status = "approved"
+            full_name = f"User {clean_id[-4:]}" if len(clean_id) >= 4 else "Turf Player"
 
-        user = User(
-            firebase_uid=firebase_uid,
-            email=email,
-            phone=clean_identifier if not is_email else None,
-            full_name=full_name,
-            role=user_role,
-            owner_status=owner_status,
-            is_verified=True
-        )
-        db.add(user)
-        await db.flush()
+            user = User(
+                firebase_uid=firebase_uid,
+                email=email,
+                phone=clean_identifier if not is_email else None,
+                full_name=full_name,
+                role=user_role,
+                owner_status=owner_status,
+                is_verified=True
+            )
+            db.add(user)
+            await db.flush()
 
-        # Initialize wallet
-        wallet = Wallet(user_id=user.id, balance=500.0, coins=120)
-        db.add(wallet)
-    else:
-        user.is_verified = True
-        if request.role == "owner" and user.role != "admin":
-            user.role = "owner"
-        db.add(user)
+            # Initialize wallet
+            wallet = Wallet(user_id=user.id, balance=500.0, coins=120)
+            db.add(wallet)
+        else:
+            user.is_verified = True
+            db.add(user)
 
-    await db.commit()
-    await db.refresh(user)
+        await db.commit()
+        await db.refresh(user)
 
     # Generate JWT
     token_payload = {
@@ -307,7 +545,8 @@ async def verify_otp(request: VerifyOTPRequest, db: AsyncSession = Depends(get_d
         "email": user.email,
         "name": user.full_name,
         "role": user.role,
-        "owner_status": user.owner_status or "pending"
+        "owner_status": user.owner_status or "pending",
+        "token_version": int(getattr(user, "token_version", 1) or 1),
     }
     access_token = create_access_token(token_payload)
 
@@ -321,7 +560,7 @@ async def verify_otp(request: VerifyOTPRequest, db: AsyncSession = Depends(get_d
 async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_db)):
     """Customer registration with email, hashed password, and initial wallet setup."""
     clean_email = request.email.strip().lower()
-    clean_phone = request.phone.strip() if request.phone else None
+    clean_phone = request.phone.strip() if request.phone and request.phone.strip() else None
     clean_name = request.full_name.strip() if request.full_name else "User"
     password = request.password.strip()
 
@@ -329,32 +568,22 @@ async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=400, detail="Email and password are required")
 
     existing_res = await db.execute(select(User).filter(User.email == clean_email))
-    existing_user = existing_res.scalar_one_or_none()
-    if existing_user:
-        if not existing_user.hashed_password:
-            existing_user.hashed_password = hash_password(password)
-            if clean_name and existing_user.full_name == "User":
-                existing_user.full_name = clean_name
-            if clean_phone and not existing_user.phone:
-                existing_user.phone = clean_phone
-            db.add(existing_user)
-            await db.commit()
-            await db.refresh(existing_user)
-            token = create_access_token({
-                "uid": existing_user.firebase_uid,
-                "user_id": existing_user.id,
-                "email": existing_user.email,
-                "name": existing_user.full_name,
-                "role": existing_user.role,
-                "owner_status": existing_user.owner_status or "approved"
-            })
-            return AuthTokenResponse(access_token=token, token_type="bearer", user=existing_user)
-        else:
-            raise HTTPException(status_code=400, detail="This email is already registered. Please log in.")
+    if existing_res.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="This email is already registered. Please log in.")
+
+    if clean_phone:
+        existing_phone_res = await db.execute(select(User).filter(User.phone == clean_phone))
+        if existing_phone_res.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="This phone number is already registered. Please log in.")
 
     clean_id = clean_email.replace("@", "_").replace(".", "_")
+    firebase_uid = f"usr_{clean_id}"
+    existing_uid_res = await db.execute(select(User).filter(User.firebase_uid == firebase_uid))
+    if existing_uid_res.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="This account is already registered. Please log in.")
+
     new_user = User(
-        firebase_uid=f"usr_{clean_id}",
+        firebase_uid=firebase_uid,
         email=clean_email,
         full_name=clean_name,
         phone=clean_phone,
@@ -377,7 +606,8 @@ async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_
         "email": new_user.email,
         "name": new_user.full_name,
         "role": new_user.role,
-        "owner_status": new_user.owner_status or "approved"
+        "owner_status": new_user.owner_status or "approved",
+        "token_version": int(getattr(new_user, "token_version", 1) or 1),
     })
     return AuthTokenResponse(access_token=token, token_type="bearer", user=new_user)
 
@@ -396,12 +626,12 @@ async def register_owner(request: RegisterOwnerRequest, db: AsyncSession = Depen
     # Check if email already registered
     existing_email = await db.execute(select(User).filter(User.email == clean_email))
     if existing_email.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="This email address is already registered. Please sign in.")
+        raise HTTPException(status_code=409, detail="This email address is already registered. Please sign in.")
 
     # Check if phone already registered
     existing_phone = await db.execute(select(User).filter(User.phone == clean_phone))
     if existing_phone.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="This mobile number is already registered. Please sign in.")
+        raise HTTPException(status_code=409, detail="This mobile number is already registered. Please sign in.")
 
     # Create owner user
     uid = f"own_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{clean_phone[-4:] if len(clean_phone) >= 4 else '0000'}"
@@ -453,18 +683,23 @@ async def register_owner(request: RegisterOwnerRequest, db: AsyncSession = Depen
         "email": owner_user.email,
         "name": owner_user.full_name,
         "role": owner_user.role,
-        "owner_status": owner_user.owner_status
+        "owner_status": owner_user.owner_status,
+        "token_version": int(getattr(owner_user, "token_version", 1) or 1),
     }
     access_token = create_access_token(token_payload)
 
-    await ws_manager.broadcast("booking_updates", {
-        "type": "turf_registration_submitted",
-        "turf_id": turf.id,
-        "owner_id": owner_user.id,
-        "name": turf.name,
-        "status": "pending",
-        "owner_name": owner_user.full_name
-    })
+    await ws_manager.broadcast_booking_update(
+        {
+            "type": "turf_registration_submitted",
+            "turf_id": turf.id,
+            "owner_id": owner_user.id,
+            "name": turf.name,
+            "status": "pending",
+            "owner_name": owner_user.full_name,
+        },
+        owner_id=owner_user.id,
+        turf_id=turf.id,
+    )
 
     return AuthTokenResponse(
         access_token=access_token,
@@ -484,25 +719,15 @@ async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
         logger.warning(f"[AUTH LOGIN FAIL] User not found for email: '{email_clean}'")
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    # If user has hashed password, verify it
+    # Verify stored password hash (no master or unpassworded fallbacks permitted)
     is_valid_pw = False
     if user.hashed_password:
         is_valid_pw = verify_password(request.password, user.hashed_password)
-    
-    # Master admin fallback passwords for admin accounts
-    if not is_valid_pw and user.role == "admin":
-        if request.password in ["AdminMaster@2026!", "admin123", "password123", "Admin@2026!"]:
+        if is_valid_pw and needs_rehash(user.hashed_password):
             user.hashed_password = hash_password(request.password)
             db.add(user)
             await db.commit()
-            is_valid_pw = True
-
-    # Fallback for accounts created via OTP/OAuth/legacy sync without an existing hashed password
-    if not is_valid_pw and not user.hashed_password and len(request.password) >= 4:
-        user.hashed_password = hash_password(request.password)
-        db.add(user)
-        await db.commit()
-        is_valid_pw = True
+            await db.refresh(user)
 
     if not is_valid_pw:
         logger.warning(f"[AUTH LOGIN FAIL] Password verification failed for: '{email_clean}'")
@@ -516,7 +741,8 @@ async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
         "email": user.email,
         "name": user.full_name,
         "role": user.role,
-        "owner_status": user.owner_status or "pending"
+        "owner_status": user.owner_status or "pending",
+        "token_version": int(getattr(user, "token_version", 1) or 1),
     }
     access_token = create_access_token(token_payload)
 
@@ -528,84 +754,77 @@ async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
 
 @router.post("/forgot-password")
 async def forgot_password(request: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
-    """Send real-time password recovery verification code."""
-    identifier = request.identifier.strip()
-    is_email = "@" in identifier
+    """Generate and dispatch a password recovery verification code via configured SMS provider."""
+    raw_identifier = request.identifier.strip()
+    clean_identifier, is_email = _normalize_otp_identifier(raw_identifier)
 
     if is_email:
-        query = await db.execute(select(User).filter(User.email == identifier.lower()))
-    else:
-        query = await db.execute(select(User).filter(User.phone == identifier))
-    user = query.scalar_one_or_none()
+        raise HTTPException(
+            status_code=503,
+            detail="Email password reset is not available because no email delivery provider is configured.",
+        )
 
+    if not _has_sms_gateway_configured() and not _is_dev_otp_allowed():
+        raise HTTPException(
+            status_code=503,
+            detail="SMS delivery provider is not configured. Password reset via SMS is unavailable.",
+        )
+
+    now = datetime.utcnow()
+    await _check_send_rate_limit(db, clean_identifier, raw_identifier, "password_reset", now)
+
+    user = await _find_user_by_identifier(db, clean_identifier, raw_identifier, is_email=False)
     if not user:
-        # Return generic message to prevent enumeration
         return {
             "success": True,
-            "message": "If this account exists, a recovery code has been sent."
+            "message": "If this account exists, a recovery code has been sent.",
         }
 
-    code = f"{random.randint(100000, 999999)}"
-    expires_at = datetime.utcnow() + timedelta(minutes=15)
-
-    otp_record = OTPCode(
-        identifier=identifier,
-        code=code,
-        expires_at=expires_at,
-        is_used=False
-    )
-    db.add(otp_record)
-    await db.commit()
-
-    logger.info(f"[PASSWORD RESET] Code '{code}' generated for {identifier}")
+    otp_record, code = await _issue_otp_challenge(db, clean_identifier, raw_identifier, "password_reset", now)
+    sms_sent, gateway, err_msg = await dispatch_sms_to_phone(clean_identifier, code)
+    if not sms_sent:
+        otp_record.is_used = True
+        db.add(otp_record)
+        await db.commit()
+        status_code = 503 if gateway == "none" else 502
+        raise HTTPException(status_code=status_code, detail=f"Failed to send password reset SMS: {err_msg}")
 
     return {
         "success": True,
-        "message": f"Password reset code sent to {identifier}",
-        "otp": code
+        "message": "If this account exists, a recovery code has been sent.",
+        "expires_in": _OTP_TTL_MINUTES * 60,
     }
 
 @router.post("/reset-password")
 async def reset_password(request: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
-    """Reset user password using valid verification code."""
-    identifier = request.identifier.strip()
+    """Reset user password using a verified, unexpired backend OTP challenge."""
+    raw_identifier = request.identifier.strip()
+    clean_identifier, is_email = _normalize_otp_identifier(raw_identifier)
     code = request.code.strip()
+    new_password = request.new_password.strip()
 
-    is_valid_test = (code == "123456")
-    otp_record = None
+    if not code or not new_password:
+        raise HTTPException(status_code=400, detail="Verification code and new password are required")
 
-    if not is_valid_test:
-        result = await db.execute(
-            select(OTPCode).filter(
-                OTPCode.identifier == identifier,
-                OTPCode.code == code,
-                OTPCode.is_used == False,
-                OTPCode.expires_at >= datetime.utcnow()
-            )
+    now = datetime.utcnow()
+    is_sqlite = _is_sqlite_session(db)
+    async with _sqlite_critical_section(db):
+        await _verify_otp_challenge_tx(
+            db, clean_identifier, raw_identifier, "password_reset", code, now, is_sqlite=is_sqlite
         )
-        otp_record = result.scalar_one_or_none()
-        if not otp_record:
-            raise HTTPException(status_code=400, detail="Invalid or expired reset code")
 
-    is_email = "@" in identifier
-    if is_email:
-        user_query = await db.execute(select(User).filter(User.email == identifier.lower()))
-    else:
-        user_query = await db.execute(select(User).filter(User.phone == identifier))
-    user = user_query.scalar_one_or_none()
+        user = await _find_user_by_identifier(db, clean_identifier, raw_identifier, is_email)
+        if not user:
+            await db.commit()
+            raise HTTPException(status_code=404, detail="Account not found")
 
-    if not user:
-        raise HTTPException(status_code=404, detail="Account not found")
-
-    user.hashed_password = hash_password(request.new_password)
-    db.add(user)
-
-    if otp_record:
-        otp_record.is_used = True
-        db.add(otp_record)
-
-    await db.commit()
-    logger.info(f"Password reset successfully for user id={user.id}")
+        user.hashed_password = hash_password(new_password)
+        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+        db.add(user)
+        await db.commit()
+        user_id = user.id
+    await ws_manager.disconnect_user(user_id, code=1008, reason="Password reset")
+    logger.info(f"Password reset successfully for user id={user_id}")
 
     return {
         "success": True,
@@ -618,22 +837,36 @@ async def change_password(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    """Change current authenticated user's password."""
-    firebase_uid = current_user.get("uid")
-    result = await db.execute(select(User).filter(User.firebase_uid == firebase_uid))
-    user = result.scalar_one_or_none()
-
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    """Change current authenticated user's password and invalidate prior JWTs."""
+    user = await require_db_user(db, current_user)
 
     if user.hashed_password and not verify_password(request.old_password, user.hashed_password):
         raise HTTPException(status_code=400, detail="Incorrect current password")
 
     user.hashed_password = hash_password(request.new_password)
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     db.add(user)
     await db.commit()
+    await ws_manager.disconnect_user(user.id, code=1008, reason="Password changed")
 
     return {
         "success": True,
         "message": "Password updated successfully"
+    }
+
+
+@router.post("/logout")
+async def logout(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Invalidate previously issued backend JWTs and terminate active WebSocket sessions."""
+    user = await require_db_user(db, current_user)
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    db.add(user)
+    await db.commit()
+    await ws_manager.disconnect_user(user.id, code=1008, reason="Logged out")
+    return {
+        "success": True,
+        "message": "Logged out successfully",
     }

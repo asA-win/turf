@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, ForeignKey, DateTime, Text
+from sqlalchemy import CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, String, Boolean, Text, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.db.session import Base
@@ -18,6 +18,7 @@ class User(Base):
     rejection_reason = Column(String, nullable=True)
     business_name = Column(String, nullable=True)
     city = Column(String, nullable=True)
+    token_version = Column(Integer, default=1, nullable=False, server_default=text("1"))
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class Turf(Base):
@@ -260,7 +261,7 @@ class TournamentMatch(Base):
 
 class Team(Base):
     __tablename__ = "teams"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, index=True)
     captain_id = Column(Integer, ForeignKey("users.id"), nullable=True)
@@ -268,6 +269,40 @@ class Team(Base):
     wins = Column(Integer, default=9)
     goals_scored = Column(Integer, default=32)
     rank = Column(Integer, default=2)
+
+    members = relationship(
+        "TeamMember",
+        back_populates="team",
+        cascade="all, delete-orphan",
+        order_by="TeamMember.id",
+    )
+
+
+class TeamMember(Base):
+    __tablename__ = "team_members"
+    __table_args__ = (
+        UniqueConstraint("team_id", "user_id", name="uq_team_member_team_user"),
+        Index(
+            "uq_team_member_guest_name",
+            "team_id",
+            text("LOWER(member_name)"),
+            unique=True,
+            sqlite_where=text("user_id IS NULL"),
+            postgresql_where=text("user_id IS NULL"),
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    team_id = Column(Integer, ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    member_name = Column(String, nullable=False)
+    role = Column(String, nullable=False, default="Player")
+    status = Column(String, nullable=False, default="invited")
+    invited_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    team = relationship("Team", back_populates="members")
+    user = relationship("User", foreign_keys=[user_id])
 
 class CommunityPost(Base):
     __tablename__ = "community_posts"
@@ -313,21 +348,41 @@ class ParkingReservation(Base):
 
 class StockShare(Base):
     __tablename__ = "stock_shares"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     turf_id = Column(Integer, ForeignKey("turfs.id"))
     share_price = Column(Float, default=128.75)
     price_change_percentage = Column(Float, default=6.99)
     available_shares = Column(Integer, default=1000)
-    
+
     turf = relationship("Turf")
+
+
+class StockHolding(Base):
+    __tablename__ = "stock_holdings"
+    __table_args__ = (
+        UniqueConstraint("user_id", "stock_id", name="uq_stock_holding_user_stock"),
+        CheckConstraint("shares_owned >= 0", name="ck_stock_holding_non_negative"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    stock_id = Column(Integer, ForeignKey("stock_shares.id", ondelete="CASCADE"), nullable=False, index=True)
+    shares_owned = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user = relationship("User")
+    stock = relationship("StockShare")
 
 class OTPCode(Base):
     __tablename__ = "otp_codes"
     
     id = Column(Integer, primary_key=True, index=True)
     identifier = Column(String, index=True) # phone or email
-    code = Column(String, index=True)
+    code = Column(String, index=True) # keyed HMAC-SHA256 digest
+    purpose = Column(String, default="login", nullable=True) # 'login' or 'password_reset'
+    attempts = Column(Integer, default=0)
+    locked_until = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     expires_at = Column(DateTime)
     is_used = Column(Boolean, default=False)

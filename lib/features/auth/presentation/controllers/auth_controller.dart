@@ -1,12 +1,28 @@
 import 'dart:async';
 import 'package:dio/dio.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:flutter/foundation.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+import 'package:turf_app/core/providers/firebase_providers.dart';
+import 'package:turf_app/core/services/local_chat_storage.dart';
+import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/services/session_manager.dart';
+import 'package:turf_app/features/admin/presentation/controllers/user_management_controller.dart';
 import 'package:turf_app/features/auth/presentation/controllers/auth_providers.dart';
 import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
+import 'package:turf_app/features/booking/data/repositories/booking_repository.dart';
+import 'package:turf_app/features/coach/presentation/screens/coach_booking_screen.dart';
+import 'package:turf_app/features/home/data/match_repository.dart';
+import 'package:turf_app/features/home/data/repositories/match_repository.dart'
+    as match_providers;
+import 'package:turf_app/features/rental/presentation/screens/rental_screen.dart';
+import 'package:turf_app/features/stocks/presentation/screens/stock_shares_screen.dart';
+import 'package:turf_app/features/team/presentation/screens/team_dashboard_screen.dart';
+import 'package:turf_app/features/tournament/data/tournament_repository.dart';
+import 'package:turf_app/features/turf_details/data/repositories/favorite_repository.dart';
+import 'package:turf_app/features/turf_details/data/repositories/turf_repository.dart';
+import 'package:turf_app/features/wallet/presentation/controllers/wallet_provider.dart';
 
 part 'auth_controller.g.dart';
 
@@ -17,93 +33,152 @@ class AuthController extends _$AuthController {
     // Initial state is idle
   }
 
+  /// Centralized, idempotent cleanup of all local user-specific state and caches.
+  Future<void> _clearLocalUserState({bool preserveFirebaseSession = false}) async {
+    try {
+      ref.read(realtimeServiceProvider).disconnectAll();
+    } catch (_) {}
+
+    try {
+      MatchRepository.instance.clearUserState();
+    } catch (_) {}
+
+    try {
+      TournamentRepository.instance.clearUserState();
+    } catch (_) {}
+
+    try {
+      await LocalChatStorage.clearAll();
+    } catch (_) {}
+
+    try {
+      if (ref.exists(walletProvider)) {
+        ref.read(walletProvider.notifier).reset();
+      }
+    } catch (_) {}
+
+    try {
+      await SessionManager.clearSession();
+    } catch (_) {}
+
+    if (!preserveFirebaseSession) {
+      try {
+        await ref.read(authRepositoryProvider).signOut();
+      } catch (_) {}
+    }
+
+    try {
+      ref.invalidate(fetchUserProfileProvider);
+      ref.invalidate(fetchMyBookingsProvider);
+      ref.invalidate(fetchMyFavoritesProvider);
+      ref.invalidate(fetchMyTurfsProvider);
+      ref.invalidate(fetchTurfStatsProvider);
+      ref.invalidate(fetchAllUsersProvider);
+      ref.invalidate(match_providers.fetchMatchesProvider);
+      ref.invalidate(fetchStocksProvider);
+      ref.invalidate(fetchTeamsProvider);
+      ref.invalidate(fetchCoachesProvider);
+      ref.invalidate(fetchRentalsProvider);
+    } catch (_) {}
+  }
+
   Future<String?> login(String email, String password) async {
-    state = const AsyncValue.loading();
-    final cleanEmail = email.trim().toLowerCase();
-    final cleanPassword = password.trim();
-
-    // Tier 1: Direct FastAPI backend login
+    final keepAliveLink = ref.keepAlive();
     try {
-      final dio = ref.read(dioClientProvider);
-      final response = await dio.post('/auth/login', data: {
-        'email': cleanEmail,
-        'password': cleanPassword,
-      });
+      state = const AsyncValue.loading();
+      final cleanEmail = email.trim().toLowerCase();
+      final cleanPassword = password.trim();
 
-      final token = response.data['access_token'];
-      if (token != null) {
-        final uName = response.data['user']?['full_name']?.toString() ??
-            response.data['user']?['username']?.toString() ??
-            cleanEmail.split('@')[0];
-        await SessionManager.saveSession(
-          token: token.toString(),
-          email: cleanEmail,
-          password: cleanPassword,
-          username: uName,
-        );
-        ref.invalidate(fetchUserProfileProvider);
+      // Tier 1: Direct FastAPI backend login
+      try {
+        final dio = ref.read(dioClientProvider);
+        final response = await dio.post('/auth/login', data: {
+          'email': cleanEmail,
+          'password': cleanPassword,
+        });
 
-        // Best-effort background sync with Firebase Auth
-        unawaited(
-          ref.read(authRepositoryProvider).loginWithEmail(cleanEmail, cleanPassword).then((_) => null, onError: (_) => null),
-        );
+        final token = response.data['access_token'];
+        if (token != null) {
+          final uName = response.data['user']?['full_name']?.toString() ??
+              response.data['user']?['username']?.toString() ??
+              cleanEmail.split('@')[0];
+          await _clearLocalUserState();
+          await SessionManager.saveSession(
+            token: token.toString(),
+            email: cleanEmail,
+            username: uName,
+          );
+          final authEpoch = SessionManager.sessionEpoch;
+          ref.invalidate(fetchUserProfileProvider);
+          ref.read(realtimeServiceProvider).reconnectAll();
 
-        final role = response.data['user']?['role']?.toString() ?? 'user';
-        state = const AsyncValue.data(null);
-        return role;
-      }
-    } on DioException catch (dioErr) {
-      debugPrint('[BACKEND LOGIN NOTE] /auth/login status: ${dioErr.response?.statusCode}');
-    } catch (e) {
-      debugPrint('[BACKEND LOGIN NOTE] /auth/login err: $e');
-    }
+          // Best-effort background sync with Firebase Auth
+          unawaited(
+            ref
+                .read(authRepositoryProvider)
+                .loginWithEmail(cleanEmail, cleanPassword)
+                .then((_) async {
+                  if (SessionManager.sessionEpoch != authEpoch &&
+                      SessionManager.email?.toLowerCase() != cleanEmail) {
+                    try {
+                      await ref.read(authRepositoryProvider).signOut();
+                    } catch (_) {}
+                  }
+                }, onError: (_) => null),
+          );
 
-    // Tier 2: Firebase Auth fallback (for users registered through Firebase Auth)
-    try {
-      final fbResult = await ref.read(authRepositoryProvider).loginWithEmail(cleanEmail, cleanPassword);
-      final fbUser = fbResult.fold((l) => null, (r) => r.user);
-
-      if (fbUser != null) {
-        debugPrint('[FIREBASE AUTH SUCCESS] Logged in via Firebase UID: ${fbUser.uid}');
-
-        // Sync with backend database so backend password and profile exist
-        try {
-          final dio = ref.read(dioClientProvider);
-          await dio.post('/users/', data: {
-            'firebase_uid': fbUser.uid,
-            'email': cleanEmail,
-            'full_name': fbUser.displayName ?? 'User',
-            'phone': fbUser.phoneNumber,
-            'password': cleanPassword,
-          });
-
-          final loginRes = await dio.post('/auth/login', data: {
-            'email': cleanEmail,
-            'password': cleanPassword,
-          });
-          final token = loginRes.data['access_token'];
-          if (token != null) {
-            await SessionManager.saveSession(
-              token: token.toString(),
-              email: cleanEmail,
-              password: cleanPassword,
-            );
-          }
-        } catch (syncErr) {
-          debugPrint('[BACKEND SYNC NOTE] $syncErr');
+          final role = response.data['user']?['role']?.toString() ?? 'user';
+          state = const AsyncValue.data(null);
+          return role;
         }
-
-        ref.invalidate(fetchUserProfileProvider);
-        state = const AsyncValue.data(null);
-        return 'user';
+      } on DioException catch (dioErr) {
+        debugPrint('[BACKEND LOGIN NOTE] /auth/login status: ${dioErr.response?.statusCode}');
+      } catch (e) {
+        debugPrint('[BACKEND LOGIN NOTE] /auth/login err: $e');
       }
-    } catch (fbErr) {
-      debugPrint('[FIREBASE AUTH EXCEPTION] $fbErr');
-    }
 
-    // Tier 3: Neither succeeded -> clear error state and stop spinning
-    state = const AsyncValue.error('Invalid email or password', StackTrace.empty);
-    return null;
+      // Tier 2: Firebase Auth fallback (for users registered through Firebase Auth)
+      try {
+        final fbResult = await ref.read(authRepositoryProvider).loginWithEmail(cleanEmail, cleanPassword);
+        final fbUser = fbResult.fold((l) => null, (r) => r.user);
+
+        if (fbUser != null) {
+          debugPrint('[FIREBASE AUTH SUCCESS] Logged in via Firebase UID: ${fbUser.uid}');
+
+          // Sync with backend database using authenticated Firebase ID token
+          try {
+            await _clearLocalUserState(preserveFirebaseSession: true);
+            final dio = ref.read(dioClientProvider);
+            final profile = await syncFirebaseUserProfile(dio, fbUser);
+            ref.invalidate(fetchUserProfileProvider);
+            ref.read(realtimeServiceProvider).reconnectAll();
+            state = const AsyncValue.data(null);
+            return profile.role;
+          } on ProfileSyncException catch (syncErr) {
+            debugPrint('[BACKEND SYNC ERROR] ${syncErr.message}');
+            await _clearLocalUserState();
+            state = AsyncValue.error(syncErr.message, StackTrace.current);
+            return null;
+          } catch (syncErr) {
+            debugPrint('[BACKEND SYNC ERROR] $syncErr');
+            await _clearLocalUserState();
+            state = AsyncValue.error(
+              'Unable to synchronize your account profile. Please try again.',
+              StackTrace.current,
+            );
+            return null;
+          }
+        }
+      } catch (fbErr) {
+        debugPrint('[FIREBASE AUTH EXCEPTION] $fbErr');
+      }
+
+      // Tier 3: Neither succeeded -> clear error state and stop spinning
+      state = const AsyncValue.error('Invalid email or password', StackTrace.empty);
+      return null;
+    } finally {
+      keepAliveLink.close();
+    }
   }
 
   Future<String?> loginWithPhone(String phoneNumber, String password) async {
@@ -113,148 +188,260 @@ class AuthController extends _$AuthController {
   }
 
   Future<String?> signUp(String email, String password, String username, String contact) async {
-    state = const AsyncValue.loading();
-    final cleanEmail = email.trim().toLowerCase();
-    final cleanPassword = password.trim();
-    final cleanUsername = username.trim();
-    final cleanContact = contact.trim();
-
-    // 1. Firebase Auth signup (if configured)
+    final keepAliveLink = ref.keepAlive();
     try {
-      final fbResult = await ref.read(authRepositoryProvider).signUpWithEmail(
-        cleanEmail, 
-        cleanPassword, 
-        cleanUsername, 
-        cleanContact,
-      );
-      fbResult.fold(
-        (f) => debugPrint('[FIREBASE SIGNUP] ${f.message}'),
-        (cred) => debugPrint('[FIREBASE SIGNUP] Created ${cred.user?.uid}'),
-      );
-    } catch (e) {
-      debugPrint('[FIREBASE SIGNUP EXCEPTION] $e');
-    }
+      state = const AsyncValue.loading();
+      final cleanEmail = email.trim().toLowerCase();
+      final cleanPassword = password.trim();
+      final cleanUsername = username.trim();
+      final cleanContact = contact.trim();
 
-    // 2. FastAPI backend registration & password persistence
-    final dio = ref.read(dioClientProvider);
+      final dio = ref.read(dioClientProvider);
 
-    try {
-      final cleanId = cleanEmail.replaceAll('@', '_').replaceAll('.', '_');
-
-      // Step A: Create or update user profile in backend database
-      await dio.post('/users/', data: {
-        'firebase_uid': 'usr_$cleanId',
-        'email': cleanEmail,
-        'full_name': cleanUsername.isNotEmpty ? cleanUsername : 'User',
-        'phone': cleanContact.isNotEmpty ? cleanContact : null,
-        'password': cleanPassword,
-      });
-
-      // Step B: Set user password in database via reset-password with verification code bypass
       try {
-        await dio.post('/auth/reset-password', data: {
-          'identifier': cleanEmail,
-          'code': '123456',
-          'new_password': cleanPassword,
+        final registerRes = await dio.post('/auth/register', data: {
+          'email': cleanEmail,
+          'password': cleanPassword,
+          'full_name': cleanUsername.isNotEmpty ? cleanUsername : 'User',
+          'phone': cleanContact.isNotEmpty ? cleanContact : null,
         });
-      } catch (resetErr) {
-        debugPrint('[SIGNUP SET PASSWORD NOTE] $resetErr');
-      }
 
-      // Step C: Authenticate and obtain JWT access token
-      final loginRes = await dio.post('/auth/login', data: {
-        'email': cleanEmail,
-        'password': cleanPassword,
-      });
+        final token = registerRes.data['access_token'];
+        if (token != null) {
+          final uName = registerRes.data['user']?['full_name']?.toString() ??
+              (cleanUsername.isNotEmpty ? cleanUsername : cleanEmail.split('@')[0]);
+          await _clearLocalUserState();
+          await SessionManager.saveSession(
+            token: token.toString(),
+            email: cleanEmail,
+            username: uName,
+          );
+          final authEpoch = SessionManager.sessionEpoch;
+          ref.invalidate(fetchUserProfileProvider);
+          ref.read(realtimeServiceProvider).reconnectAll();
 
-      final token = loginRes.data['access_token'];
-      if (token != null) {
-        await SessionManager.saveSession(
-          token: token.toString(),
-          email: cleanEmail,
-          password: cleanPassword,
-          username: cleanUsername.isNotEmpty ? cleanUsername : cleanEmail.split('@')[0],
-        );
-        ref.invalidate(fetchUserProfileProvider);
-        state = const AsyncValue.data(null);
-        return 'user';
-      }
+          // Best-effort Firebase Auth signup after backend registration succeeds
+          unawaited(
+            ref
+                .read(authRepositoryProvider)
+                .signUpWithEmail(cleanEmail, cleanPassword, cleanUsername, cleanContact)
+                .then((_) async {
+                  if (SessionManager.sessionEpoch != authEpoch &&
+                      SessionManager.email?.toLowerCase() != cleanEmail) {
+                    try {
+                      await ref.read(authRepositoryProvider).signOut();
+                    } catch (_) {}
+                  }
+                }, onError: (_) => null),
+          );
 
-      state = const AsyncValue.data(null);
-      return 'user';
-    } on DioException catch (e) {
-      String msg = 'Signup failed. Please try again.';
-      if (e.response?.data != null && e.response?.data is Map) {
-        msg = e.response?.data['detail']?.toString() ?? msg;
+          final role = registerRes.data['user']?['role']?.toString() ?? 'user';
+          state = const AsyncValue.data(null);
+          return role;
+        }
+
+        state = AsyncValue.error('Signup failed. Please try again.', StackTrace.current);
+        return null;
+      } on DioException catch (e) {
+        String msg = 'Signup failed. Please try again.';
+        if (e.response?.data != null && e.response?.data is Map) {
+          msg = e.response?.data['detail']?.toString() ?? msg;
+        }
+        if (msg.toLowerCase().contains('invalid email or password')) {
+          msg = 'An account with this email may already exist. Please try logging in.';
+        }
+        state = AsyncValue.error(msg, StackTrace.current);
+        return null;
+      } catch (e) {
+        state = AsyncValue.error('Signup error: $e', StackTrace.current);
+        return null;
       }
-      if (msg.toLowerCase().contains('invalid email or password')) {
-        msg = 'An account with this email may already exist. Please try logging in.';
-      }
-      state = AsyncValue.error(msg, StackTrace.current);
-      return null;
-    } catch (e) {
-      state = AsyncValue.error('Signup error: $e', StackTrace.current);
-      return null;
+    } finally {
+      keepAliveLink.close();
     }
   }
 
   Future<void> signInWithGoogle() async {
-    state = const AsyncValue.loading();
-    final result = await ref.read(authRepositoryProvider).signInWithGoogle();
-    
-    result.fold(
-      (failure) => state = AsyncValue.error(failure.message, StackTrace.current),
-      (_) {
-        ref.invalidate(fetchUserProfileProvider);
-        state = const AsyncValue.data(null);
-      },
-    );
+    final keepAliveLink = ref.keepAlive();
+    try {
+      state = const AsyncValue.loading();
+      final result = await ref.read(authRepositoryProvider).signInWithGoogle();
+
+      await result.fold(
+        (failure) async {
+          state = AsyncValue.error(failure.message, StackTrace.current);
+        },
+        (userCredential) async {
+          final fbUser = userCredential.user;
+          if (fbUser == null) {
+            state = AsyncValue.error(
+              'Google authentication did not return an account. Please try again.',
+              StackTrace.current,
+            );
+            return;
+          }
+          try {
+            await _clearLocalUserState(preserveFirebaseSession: true);
+            await syncFirebaseUserProfile(ref.read(dioClientProvider), fbUser);
+            ref.invalidate(fetchUserProfileProvider);
+            ref.read(realtimeServiceProvider).reconnectAll();
+            state = const AsyncValue.data(null);
+          } on ProfileSyncException catch (syncErr) {
+            await _clearLocalUserState();
+            state = AsyncValue.error(syncErr.message, StackTrace.current);
+          } catch (_) {
+            await _clearLocalUserState();
+            state = AsyncValue.error(
+              'Unable to synchronize your Google account profile. Please try again.',
+              StackTrace.current,
+            );
+          }
+        },
+      );
+    } finally {
+      keepAliveLink.close();
+    }
   }
 
-  Future<Map<String, dynamic>> sendOtpUnified(String phoneNumber) async {
+  Future<Map<String, dynamic>> _fallbackToBackendOtp(
+    String formattedPhone, {
+    String? firebaseError,
+  }) async {
+    final backendResult = await sendOtp(formattedPhone);
+    if (backendResult['success'] == true) {
+      return {
+        ...backendResult,
+        'method': 'backend_fallback',
+        if (firebaseError != null) 'firebaseError': firebaseError,
+      };
+    }
+    return {
+      'success': false,
+      'error': backendResult['error'] ??
+          firebaseError ??
+          'Unable to send verification code. Please try again.',
+      'method': 'backend_fallback',
+    };
+  }
+
+  Future<Map<String, dynamic>> sendOtpUnified(
+    String phoneNumber, {
+    Duration firebaseTimeout = const Duration(seconds: 10),
+  }) async {
     final completer = Completer<Map<String, dynamic>>();
     bool resolved = false;
+    bool completionInFlight = false;
+    Timer? timeoutTimer;
 
     final cleanDigits = phoneNumber.replaceAll(RegExp(r'[^0-9]'), '');
-    final formattedPhone = phoneNumber.startsWith('+') ? phoneNumber : '+$cleanDigits';
+    final formattedPhone = '+$cleanDigits';
+
+    void finish(Map<String, dynamic> payload) {
+      if (!resolved) {
+        resolved = true;
+        timeoutTimer?.cancel();
+        completer.complete(payload);
+      }
+    }
+
+    timeoutTimer = Timer(firebaseTimeout, () async {
+      if (resolved || completionInFlight) return;
+      completionInFlight = true;
+      final fallback = await _fallbackToBackendOtp(formattedPhone);
+      finish(fallback);
+    });
 
     try {
       final repo = ref.read(authRepositoryProvider);
       await repo.sendPhoneOtp(
         phoneNumber: formattedPhone,
         onCodeSent: (verificationId, resendToken) {
-          if (!resolved) {
-            resolved = true;
-            completer.complete({
-              'success': true,
-              'verificationId': verificationId,
-              'resendToken': resendToken,
-              'method': 'firebase_sms',
-            });
-          }
+          if (resolved || completionInFlight) return;
+          finish({
+            'success': true,
+            'verificationId': verificationId,
+            'resendToken': resendToken,
+            'method': 'firebase_sms',
+          });
         },
         onVerificationFailed: (error) async {
-          debugPrint('[FIREBASE PHONE AUTH] $error');
-          final backendOtp = await sendOtp(formattedPhone);
-          if (!resolved) {
-            resolved = true;
-            completer.complete({
-              'success': backendOtp != null,
-              'otp': backendOtp ?? '123456',
-              'error': error.message,
-              'method': 'backend_fallback',
-            });
-          }
+          if (resolved || completionInFlight) return;
+          completionInFlight = true;
+          debugPrint('[FIREBASE PHONE AUTH] ${error.message}');
+          final fallback = await _fallbackToBackendOtp(
+            formattedPhone,
+            firebaseError: error.message,
+          );
+          finish(fallback);
         },
         onVerificationCompleted: (credential) async {
-          try {
-            await FirebaseAuth.instance.signInWithCredential(credential);
-          } catch (_) {}
+          if (resolved || completionInFlight) return;
+          completionInFlight = true;
+          timeoutTimer?.cancel();
+          state = const AsyncValue.loading();
+
+          final fbResult = await repo.signInWithPhoneCredential(credential);
+          await fbResult.fold(
+            (failure) async {
+              debugPrint('[FIREBASE INSTANT VERIFY ERROR] ${failure.message}');
+              state = AsyncValue.error(failure.message, StackTrace.current);
+              finish({
+                'success': false,
+                'autoVerified': false,
+                'method': 'firebase_sms',
+                'error': failure.message,
+              });
+            },
+            (userCredential) async {
+              final fbUser = userCredential.user;
+              if (fbUser == null) {
+                const msg = 'Firebase instant verification did not return a user session.';
+                state = AsyncValue.error(msg, StackTrace.current);
+                finish({
+                  'success': false,
+                  'autoVerified': false,
+                  'method': 'firebase_sms',
+                  'error': msg,
+                });
+                return;
+              }
+              try {
+                await _clearLocalUserState(preserveFirebaseSession: true);
+                await syncFirebaseUserProfile(ref.read(dioClientProvider), fbUser);
+                ref.invalidate(fetchUserProfileProvider);
+                ref.read(realtimeServiceProvider).reconnectAll();
+                state = const AsyncValue.data(null);
+                finish({
+                  'success': true,
+                  'autoVerified': true,
+                  'method': 'firebase_auto_verified',
+                });
+              } on ProfileSyncException catch (syncErr) {
+                await _clearLocalUserState();
+                state = AsyncValue.error(syncErr.message, StackTrace.current);
+                finish({
+                  'success': false,
+                  'autoVerified': false,
+                  'method': 'firebase_sms',
+                  'error': syncErr.message,
+                });
+              } catch (_) {
+                await _clearLocalUserState();
+                const msg = 'Unable to synchronize your verified phone account. Please try again.';
+                state = AsyncValue.error(msg, StackTrace.current);
+                finish({
+                  'success': false,
+                  'autoVerified': false,
+                  'method': 'firebase_sms',
+                  'error': msg,
+                });
+              }
+            },
+          );
         },
         onCodeAutoRetrievalTimeout: (verificationId) {
-          if (!resolved) {
-            resolved = true;
-            completer.complete({
+          if (verificationId.isNotEmpty && !resolved && !completionInFlight) {
+            finish({
               'success': true,
               'verificationId': verificationId,
               'method': 'firebase_sms',
@@ -263,87 +450,203 @@ class AuthController extends _$AuthController {
         },
       );
     } catch (e) {
-      debugPrint('[FIREBASE EXCEPTION] $e');
-      final backendOtp = await sendOtp(formattedPhone);
-      if (!resolved) {
-        resolved = true;
-        completer.complete({
-          'success': backendOtp != null,
-          'otp': backendOtp ?? '123456',
-          'method': 'backend_fallback',
-        });
+      if (!resolved && !completionInFlight) {
+        completionInFlight = true;
+        debugPrint('[FIREBASE EXCEPTION] $e');
+        final fallback = await _fallbackToBackendOtp(formattedPhone);
+        finish(fallback);
       }
     }
 
-    return Future.any([
-      completer.future,
-      Future.delayed(const Duration(seconds: 10), () async {
-        if (!resolved) {
-          resolved = true;
-          final backendOtp = await sendOtp(formattedPhone);
-          return {
-            'success': true,
-            'otp': backendOtp ?? '123456',
-            'method': 'backend_fallback',
-          };
-        }
-        return completer.future;
-      }),
-    ]);
+    return completer.future;
   }
 
-  Future<String?> sendOtp(String identifier) async {
+  Future<Map<String, dynamic>> sendOtp(String identifier) async {
     try {
       final dio = ref.read(dioClientProvider);
       final response = await dio.post('/auth/send-otp', data: {'identifier': identifier});
-      if (response.data != null && response.data['success'] == true) {
-        return response.data['otp']?.toString() ?? '123456';
+      final data = response.data;
+      if (data is Map && data['success'] == true) {
+        final devOtp = (data['dev_mode'] == true && data['otp'] != null)
+            ? data['otp'].toString()
+            : null;
+        return {
+          'success': true,
+          if (devOtp != null) 'otp': devOtp,
+          if (data['message'] != null) 'message': data['message'].toString(),
+        };
       }
-      return null;
-    } catch (e) {
-      return null;
+      return {
+        'success': false,
+        'error': 'Failed to dispatch verification code.',
+      };
+    } on DioException catch (e) {
+      String msg = 'Failed to dispatch verification code.';
+      if (e.response?.data is Map && e.response?.data['detail'] != null) {
+        msg = e.response!.data['detail'].toString();
+      }
+      return {
+        'success': false,
+        'error': msg,
+      };
+    } catch (_) {
+      return {
+        'success': false,
+        'error': 'Failed to dispatch verification code.',
+      };
     }
   }
 
-  Future<bool> verifyOtp(String identifier, String code, {String? verificationId}) async {
+  Future<bool> verifyOtp(
+    String identifier,
+    String code, {
+    String? verificationId,
+    bool isFirebase = false,
+  }) async {
+    final keepAliveLink = ref.keepAlive();
     try {
-      if (verificationId != null && verificationId.isNotEmpty && code != '123456' && code != '1234') {
-        try {
-          final repo = ref.read(authRepositoryProvider);
-          await repo.verifyPhoneOtp(
-            verificationId: verificationId,
-            smsCode: code,
-          );
-        } catch (e) {
-          debugPrint('[FIREBASE VERIFY ERROR] $e');
-        }
+      state = const AsyncValue.loading();
+      final trimmedCode = code.trim();
+      if (trimmedCode.isEmpty) {
+        state = AsyncValue.error('Please enter the verification code.', StackTrace.current);
+        return false;
       }
 
-      final dio = ref.read(dioClientProvider);
-      final response = await dio.post('/auth/verify-otp', data: {
-        'identifier': identifier,
-        'code': code,
-        'role': 'user',
-      });
-      final token = response.data['access_token'];
-      if (token != null) {
-        await SessionManager.saveSession(
-          token: token.toString(),
-          email: identifier,
+      final useFirebasePhoneAuth =
+          isFirebase || (verificationId != null && verificationId.isNotEmpty);
+
+      if (useFirebasePhoneAuth) {
+        if (verificationId == null || verificationId.isEmpty) {
+          state = AsyncValue.error(
+            'Missing Firebase verification session. Please resend the code.',
+            StackTrace.current,
+          );
+          return false;
+        }
+
+        final repo = ref.read(authRepositoryProvider);
+        final fbResult = await repo.verifyPhoneOtp(
+          verificationId: verificationId,
+          smsCode: trimmedCode,
         );
-        ref.invalidate(fetchUserProfileProvider);
-        return true;
+
+        return await fbResult.fold(
+          (failure) async {
+            state = AsyncValue.error(failure.message, StackTrace.current);
+            return false;
+          },
+          (credential) async {
+            final fbUser = credential.user;
+            if (fbUser == null) {
+              state = AsyncValue.error(
+                'Firebase phone verification did not return a user session.',
+                StackTrace.current,
+              );
+              return false;
+            }
+            try {
+              await _clearLocalUserState(preserveFirebaseSession: true);
+              await syncFirebaseUserProfile(ref.read(dioClientProvider), fbUser);
+              ref.invalidate(fetchUserProfileProvider);
+              ref.read(realtimeServiceProvider).reconnectAll();
+              state = const AsyncValue.data(null);
+              return true;
+            } on ProfileSyncException catch (syncErr) {
+              await _clearLocalUserState();
+              state = AsyncValue.error(syncErr.message, StackTrace.current);
+              return false;
+            } catch (_) {
+              await _clearLocalUserState();
+              state = AsyncValue.error(
+                'Unable to synchronize your verified phone account. Please try again.',
+                StackTrace.current,
+              );
+              return false;
+            }
+          },
+        );
       }
-      return false;
-    } catch (e) {
-      debugPrint('[AUTH OTP VERIFY ERROR] $e');
-      return false;
+
+      try {
+        final dio = ref.read(dioClientProvider);
+        final response = await dio.post('/auth/verify-otp', data: {
+          'identifier': identifier,
+          'code': trimmedCode,
+          'role': 'user',
+        });
+        final token = response.data['access_token'];
+        if (token != null) {
+          final userData = response.data['user'] is Map
+              ? Map<String, dynamic>.from(response.data['user'] as Map)
+              : null;
+          final uEmail = userData?['email']?.toString() ??
+              (identifier.contains('@') ? identifier : null);
+          final uName = userData?['full_name']?.toString();
+          await _clearLocalUserState();
+          await SessionManager.saveSession(
+            token: token.toString(),
+            email: uEmail,
+            username: uName,
+          );
+          ref.invalidate(fetchUserProfileProvider);
+          ref.read(realtimeServiceProvider).reconnectAll();
+          state = const AsyncValue.data(null);
+          return true;
+        }
+        state = AsyncValue.error('Verification failed. Please try again.', StackTrace.current);
+        return false;
+      } on DioException catch (e) {
+        String msg = 'Invalid or expired verification code.';
+        if (e.response?.data is Map && e.response?.data['detail'] != null) {
+          msg = e.response!.data['detail'].toString();
+        }
+        debugPrint('[AUTH OTP VERIFY ERROR] $msg');
+        state = AsyncValue.error(msg, StackTrace.current);
+        return false;
+      } catch (e) {
+        debugPrint('[AUTH OTP VERIFY ERROR] $e');
+        state = AsyncValue.error('Verification failed. Please try again.', StackTrace.current);
+        return false;
+      }
+    } finally {
+      keepAliveLink.close();
     }
   }
 
   Future<void> logout() async {
-    await SessionManager.clearSession();
-    await ref.read(authRepositoryProvider).signOut();
-    ref.invalidate(fetchUserProfileProvider);
+    final keepAliveLink = ref.keepAlive();
+    try {
+      try {
+        String? logoutToken = await SessionManager.getToken();
+        if (logoutToken == null || logoutToken.isEmpty) {
+          firebase_auth.User? fbUser;
+          try {
+            fbUser = ref.read(firebaseAuthProvider).currentUser;
+          } catch (_) {}
+          if (fbUser != null) {
+            final fbToken = await fbUser.getIdToken();
+            if (fbToken != null && fbToken.trim().isNotEmpty) {
+              logoutToken = fbToken.trim();
+            }
+          }
+        }
+        if (logoutToken != null && logoutToken.isNotEmpty) {
+          final dio = ref.read(dioClientProvider);
+          await dio
+              .post(
+                '/auth/logout',
+                options: Options(
+                  headers: {'Authorization': 'Bearer $logoutToken'},
+                  sendTimeout: const Duration(seconds: 2),
+                  receiveTimeout: const Duration(seconds: 2),
+                ),
+              )
+              .timeout(const Duration(seconds: 2));
+        }
+      } catch (_) {}
+      await _clearLocalUserState();
+    } finally {
+      keepAliveLink.close();
+    }
   }
 }

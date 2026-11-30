@@ -132,4 +132,20 @@ class LocalChatStorage {
       return [];
     }
   }
+
+  /// Clear all user-specific cached chat history and conversations without touching unrelated prefs
+  static Future<void> clearAll() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final chatKeys = prefs
+          .getKeys()
+          .where((k) => k.startsWith(_historyPrefix) || k.startsWith(_convsPrefix))
+          .toList();
+      for (final key in chatKeys) {
+        await prefs.remove(key);
+      }
+    } catch (e) {
+      debugPrint('[LOCAL CHAT STORAGE] Error clearing chat cache: $e');
+    }
+  }
 }

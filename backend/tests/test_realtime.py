@@ -1,61 +1,169 @@
+import json
+from datetime import datetime, timedelta
+
 import pytest
-from starlette.testclient import TestClient
-from main import app
+from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import sessionmaker
+
+from app.core.security import create_access_token
 from app.core.websocket_manager import ws_manager
+from app.db.models import DirectMessage, Team, TeamMember, Turf, User
+from app.db.session import get_db
+from main import app
 
-def test_websocket_scoreboard_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/scoreboard") as ws:
-        # Send a live score event
-        payload = {"type": "score_update", "match_id": 1, "team_a_score": 3, "team_b_score": 2}
-        ws.send_json(payload)
-        # Read back the broadcasted event
-        data = ws.receive_json()
-        assert data["type"] == "score_update"
-        assert data["team_a_score"] == 3
-        assert data["team_b_score"] == 2
 
-def test_websocket_slots_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/slots/1") as ws:
-        payload = {"type": "slot_locked", "slot_id": 42, "turf_id": 1}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "slot_locked"
-        assert data["slot_id"] == 42
+def _override_db_for_test(test_engine):
+    TestingSessionLocal = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
 
-def test_websocket_chat_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/chat/room_alpha") as ws:
-        payload = {"sender": "Ronaldo", "text": "Let's play!", "time": "6:00 PM"}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["sender"] == "Ronaldo"
-        assert data["text"] == "Let's play!"
+    async def override_get_db():
+        async with TestingSessionLocal() as session:
+            yield session
+
+    return TestingSessionLocal, override_get_db
+
+
+async def _seed_user(session_maker, *, email: str, role: str = "user", owner_status: str = "approved", full_name: str = "Test Player"):
+    async with session_maker() as session:
+        user = User(
+            firebase_uid=f"rt_{email}",
+            email=email,
+            full_name=full_name,
+            role=role,
+            owner_status=owner_status,
+            is_verified=True,
+            token_version=1,
+        )
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+        token = create_access_token({
+            "uid": user.firebase_uid,
+            "user_id": user.id,
+            "email": user.email,
+            "role": user.role,
+            "token_version": user.token_version,
+        })
+        return user, token
+
 
 @pytest.mark.asyncio
-async def test_backend_broadcast_to_websocket_client():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/slots/99") as ws:
-        # Simulate server-side lock broadcast from slots.py
-        await ws_manager.broadcast("slots_99", {
-            "type": "slot_locked",
-            "slot_id": 100,
-            "turf_id": 99,
-            "locked_by": 1
-        })
-        received = ws.receive_json()
-        assert received["type"] == "slot_locked"
-        assert received["slot_id"] == 100
-        assert received["turf_id"] == 99
+async def test_websocket_requires_auth_and_blocks_client_domain_spoofing(test_engine):
+    TestingSessionLocal, override_get_db = _override_db_for_test(test_engine)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        user, token = await _seed_user(TestingSessionLocal, email="rt_player@example.com")
+        client = TestClient(app)
 
-def test_websocket_user_session_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/user/user_123") as ws:
-        payload = {"type": "session_active", "user_id": "user_123"}
-        ws.send_json(payload)
-        received = ws.receive_json()
-        assert received["type"] == "session_active"
+        # Unauthenticated WS connection must be rejected
+        with pytest.raises(Exception):
+            with client.websocket_connect("/api/v1/ws/scoreboard"):
+                pass
+
+        # Authenticated WS ignores spoofed client domain event and replies to ping
+        with client.websocket_connect(
+            "/api/v1/ws/scoreboard",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as ws:
+            ws.send_json({"type": "score_update", "match_id": 1, "team_a_score": 99, "team_b_score": 0})
+            ws.send_json({"type": "ping"})
+            data = ws.receive_json()
+            assert data == {"type": "pong"}
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_backend_broadcast_reaches_authorized_websocket_clients(test_engine):
+    TestingSessionLocal, override_get_db = _override_db_for_test(test_engine)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        player, player_token = await _seed_user(TestingSessionLocal, email="rt_slots@example.com")
+        owner, owner_token = await _seed_user(
+            TestingSessionLocal,
+            email="rt_owner@example.com",
+            role="owner",
+            owner_status="approved",
+            full_name="Turf Owner",
+        )
+        async with TestingSessionLocal() as session:
+            turf = Turf(
+                id=99,
+                name="Realtime Arena",
+                location="Bengaluru",
+                price_per_hour=1200.0,
+                owner_id=owner.id,
+                status="approved",
+            )
+            team = Team(id=1, name="Titans", captain_id=player.id)
+            session.add_all([turf, team])
+            await session.flush()
+            session.add(
+                TeamMember(
+                    team_id=1,
+                    user_id=player.id,
+                    member_name=player.full_name,
+                    role="Captain",
+                    status="active",
+                    invited_by=player.id,
+                )
+            )
+            await session.commit()
+
+        client = TestClient(app)
+
+        with client.websocket_connect(
+            "/api/v1/ws/slots/99",
+            headers={"Authorization": f"Bearer {player_token}"},
+        ) as ws:
+            await ws_manager.broadcast("slots_99", {
+                "type": "slot_locked",
+                "slot_id": 100,
+                "turf_id": 99,
+                "locked_by": player.id,
+            })
+            received = ws.receive_json()
+            assert received["type"] == "slot_locked"
+            assert received["slot_id"] == 100
+            assert received["turf_id"] == 99
+
+        # Authorized user receives personal session events
+        with client.websocket_connect(
+            f"/api/v1/ws/user/{player.id}",
+            headers={"Authorization": f"Bearer {player_token}"},
+        ) as ws_user:
+            await ws_manager.send_to_user(player.id, {"type": "wallet_updated", "balance": 750.0, "coins": 120})
+            received_user = ws_user.receive_json()
+            assert received_user["type"] == "wallet_updated"
+            assert received_user["balance"] == 750.0
+
+        # Approved owner receives booking requests only for their turf
+        with client.websocket_connect(
+            "/api/v1/ws/booking_requests",
+            headers={"Authorization": f"Bearer {owner_token}"},
+        ) as ws_owner:
+            await ws_manager.broadcast_booking_request_for_turf(
+                99,
+                owner.id,
+                {"type": "new_booking_request", "id": 777, "turf_id": 99, "name": "Alwin"},
+            )
+            req_event = ws_owner.receive_json()
+            assert req_event["type"] == "new_booking_request"
+            assert req_event["id"] == 777
+
+        # Actual team member can exchange server-authenticated chat messages on team room 1
+        with client.websocket_connect(
+            "/api/v1/ws/chat/1",
+            headers={"Authorization": f"Bearer {player_token}"},
+        ) as ws_team:
+            ws_team.send_json({"sender": "Spoofed Admin", "sender_id": 99999, "text": "Let's play!"})
+            chat_evt = ws_team.receive_json()
+            assert chat_evt["sender_id"] == player.id
+            assert chat_evt["sender"] == player.full_name
+            assert chat_evt["text"] == "Let's play!"
+    finally:
+        app.dependency_overrides.clear()
+
 
 @pytest.mark.asyncio
 async def test_check_availability_endpoint(async_client):
@@ -63,66 +171,155 @@ async def test_check_availability_endpoint(async_client):
     assert res.status_code == 200
     assert res.json()["available"] is True
 
-def test_websocket_booking_requests_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/booking_requests") as ws:
-        payload = {"type": "new_booking_request", "id": 777, "name": "Alwin", "sport": "Football"}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "new_booking_request"
-        assert data["id"] == 777
-        assert data["name"] == "Alwin"
 
-def test_websocket_parking_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/parking") as ws:
-        payload = {"type": "parking_updated", "available_slots": 22, "total_slots": 50}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "parking_updated"
-        assert data["available_slots"] == 22
+async def _assert_public_channel_hardening(
+    test_engine,
+    *,
+    ws_path: str,
+    channel_name: str,
+    spoof_payload: dict,
+    server_payload: dict,
+    email: str,
+    approved_turf_id: int | None = None,
+    pending_turf_id: int | None = None,
+):
+    TestingSessionLocal, override_get_db = _override_db_for_test(test_engine)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        player, token = await _seed_user(TestingSessionLocal, email=email, full_name="Channel Tester")
+        if approved_turf_id is not None or pending_turf_id is not None:
+            owner, _ = await _seed_user(
+                TestingSessionLocal,
+                email=f"owner_{email}",
+                role="owner",
+                owner_status="approved",
+                full_name="Channel Owner",
+            )
+            async with TestingSessionLocal() as session:
+                if approved_turf_id is not None:
+                    session.add(
+                        Turf(
+                            id=approved_turf_id,
+                            name="Approved Pitch",
+                            location="City",
+                            price_per_hour=1000.0,
+                            owner_id=owner.id,
+                            status="approved",
+                        )
+                    )
+                if pending_turf_id is not None:
+                    session.add(
+                        Turf(
+                            id=pending_turf_id,
+                            name="Pending Pitch",
+                            location="City",
+                            price_per_hour=900.0,
+                            owner_id=owner.id,
+                            status="pending",
+                        )
+                    )
+                await session.commit()
 
-def test_websocket_community_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/community") as ws:
-        payload = {"type": "new_post", "id": 55, "content": "Match was lit!"}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "new_post"
-        assert data["content"] == "Match was lit!"
+        with TestClient(app) as client:
+            # 1. Unauthenticated connection must fail
+            with pytest.raises(Exception):
+                with client.websocket_connect(ws_path):
+                    pass
 
-def test_websocket_tournaments_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/tournaments") as ws:
-        payload = {"type": "tournament_created", "tournament_id": 99, "title": "Winter Cup"}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "tournament_created"
-        assert data["title"] == "Winter Cup"
+            if pending_turf_id is not None:
+                with pytest.raises(Exception):
+                    with client.websocket_connect(
+                        f"/api/v1/ws/reviews/{pending_turf_id}",
+                        headers={"Authorization": f"Bearer {token}"},
+                    ):
+                        pass
 
-def test_websocket_teams_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/teams") as ws:
-        payload = {"type": "member_joined", "team_id": 1, "member": {"name": "Cristiano"}}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "member_joined"
-        assert data["member"]["name"] == "Cristiano"
+            # 2. Client-supplied domain events must be dropped; server broadcast is delivered
+            with client.websocket_connect(
+                ws_path,
+                headers={"Authorization": f"Bearer {token}"},
+            ) as ws:
+                ws.send_json(spoof_payload)
+                ws.send_json({"type": "ping"})
+                assert ws.receive_json() == {"type": "pong"}
 
-def test_websocket_stocks_relay():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/stocks") as ws:
-        payload = {"type": "stock_traded", "stock_id": 1, "action": "buy", "shares": 10}
-        ws.send_json(payload)
-        data = ws.receive_json()
-        assert data["type"] == "stock_traded"
-        assert data["shares"] == 10
-
-def test_websocket_ping_pong_keepalive():
-    client = TestClient(app)
-    with client.websocket_connect("/api/v1/ws/scoreboard") as ws:
-        ws.send_json({"type": "ping"})
-        data = ws.receive_json()
-        assert data["type"] == "pong"
+                await ws_manager.broadcast(channel_name, server_payload)
+                delivered = ws.receive_json()
+                for key, expected_val in server_payload.items():
+                    assert delivered[key] == expected_val
+    finally:
+        app.dependency_overrides.clear()
 
 
+@pytest.mark.asyncio
+async def test_websocket_parking_auth_spoof_drop_and_broadcast(test_engine):
+    await _assert_public_channel_hardening(
+        test_engine,
+        ws_path="/api/v1/ws/parking",
+        channel_name="parking",
+        spoof_payload={"type": "parking_updated", "available_slots": 999},
+        server_payload={"type": "parking_updated", "available_slots": 22, "total_slots": 50},
+        email="rt_parking@example.com",
+    )
+
+
+@pytest.mark.asyncio
+async def test_websocket_tournaments_auth_spoof_drop_and_broadcast(test_engine):
+    await _assert_public_channel_hardening(
+        test_engine,
+        ws_path="/api/v1/ws/tournaments",
+        channel_name="tournaments",
+        spoof_payload={"type": "tournament_created", "tournament_id": 99, "title": "Fake Cup"},
+        server_payload={"type": "tournament_created", "tournament_id": 99, "title": "Winter Cup"},
+        email="rt_tournaments@example.com",
+    )
+
+
+@pytest.mark.asyncio
+async def test_websocket_teams_auth_spoof_drop_and_broadcast(test_engine):
+    await _assert_public_channel_hardening(
+        test_engine,
+        ws_path="/api/v1/ws/teams",
+        channel_name="teams",
+        spoof_payload={"type": "member_joined", "team_id": 1, "member": {"name": "Spoofer"}},
+        server_payload={"type": "member_joined", "team_id": 1, "member": {"name": "Cristiano"}},
+        email="rt_teams@example.com",
+    )
+
+
+@pytest.mark.asyncio
+async def test_websocket_stocks_auth_spoof_drop_and_broadcast(test_engine):
+    await _assert_public_channel_hardening(
+        test_engine,
+        ws_path="/api/v1/ws/stocks",
+        channel_name="stocks",
+        spoof_payload={"type": "stock_traded", "stock_id": 1, "action": "buy", "shares": 9999},
+        server_payload={"type": "stock_traded", "stock_id": 1, "action": "buy", "shares": 10},
+        email="rt_stocks@example.com",
+    )
+
+
+@pytest.mark.asyncio
+async def test_websocket_community_auth_spoof_drop_and_broadcast(test_engine):
+    await _assert_public_channel_hardening(
+        test_engine,
+        ws_path="/api/v1/ws/community",
+        channel_name="community",
+        spoof_payload={"type": "new_post", "id": 55, "content": "Spoofed Post"},
+        server_payload={"type": "new_post", "id": 55, "content": "Match was lit!"},
+        email="rt_community@example.com",
+    )
+
+
+@pytest.mark.asyncio
+async def test_websocket_reviews_auth_spoof_drop_and_broadcast(test_engine):
+    await _assert_public_channel_hardening(
+        test_engine,
+        ws_path="/api/v1/ws/reviews/88",
+        channel_name="reviews_88",
+        spoof_payload={"type": "new_review", "turf_id": 88, "rating": 5},
+        server_payload={"type": "new_review", "turf_id": 88, "rating": 5, "comment": "Great pitch"},
+        email="rt_reviews@example.com",
+        approved_turf_id=88,
+        pending_turf_id=89,
+    )

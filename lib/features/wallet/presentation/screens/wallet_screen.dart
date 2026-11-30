@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
+import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 import 'package:turf_app/features/wallet/presentation/controllers/wallet_provider.dart';
 
 class WalletScreen extends ConsumerStatefulWidget {
@@ -16,24 +17,34 @@ class WalletScreen extends ConsumerStatefulWidget {
 
 class _WalletScreenState extends ConsumerState<WalletScreen> {
   StreamSubscription<Map<String, dynamic>>? _walletSub;
+  int? _subscribedUserId;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(walletProvider.notifier).loadWallet();
-      try {
-        _walletSub = ref.read(realtimeServiceProvider).connectToChannel('booking_updates').listen((event) {
-          if (mounted && event['type'] == 'wallet_updated') {
-            final balance = (event['balance'] as num?)?.toDouble();
-            final coins = (event['coins'] as num?)?.toInt();
-            if (balance != null) {
-              ref.read(walletProvider.notifier).updateFromRealtime(balance, coins);
-            }
-          }
-        });
-      } catch (_) {}
+      _subscribeWalletChannel();
     });
+  }
+
+  Future<void> _subscribeWalletChannel() async {
+    try {
+      var userId = ref.read(fetchUserProfileProvider).valueOrNull?.id;
+      userId ??= (await ref.read(fetchUserProfileProvider.future))?.id;
+      if (!mounted || userId == null || userId <= 0 || _subscribedUserId == userId) return;
+      _subscribedUserId = userId;
+      _walletSub?.cancel();
+      _walletSub = ref.read(realtimeServiceProvider).connectToChannel('user/$userId').listen((event) {
+        if (mounted && event['type'] == 'wallet_updated') {
+          final balance = (event['balance'] as num?)?.toDouble();
+          final coins = (event['coins'] as num?)?.toInt();
+          if (balance != null) {
+            ref.read(walletProvider.notifier).updateFromRealtime(balance, coins);
+          }
+        }
+      });
+    } catch (_) {}
   }
 
   @override
@@ -43,6 +54,7 @@ class _WalletScreenState extends ConsumerState<WalletScreen> {
   }
   void _showAddMoneyModal() {
     int selectedAmount = 1000;
+    bool isSubmitting = false;
     showModalBottomSheet(
       context: context,
       backgroundColor: AppTheme.cardDark,
@@ -58,7 +70,7 @@ class _WalletScreenState extends ConsumerState<WalletScreen> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text('Add Money to Wallet', style: GoogleFonts.poppins(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textWhite)),
-                  IconButton(icon: const Icon(Icons.close, color: AppTheme.textGrey), onPressed: () => Navigator.pop(ctx)),
+                  IconButton(icon: const Icon(Icons.close, color: AppTheme.textGrey), onPressed: isSubmitting ? null : () => Navigator.pop(ctx)),
                 ],
               ),
               const SizedBox(height: 12),
@@ -69,7 +81,7 @@ class _WalletScreenState extends ConsumerState<WalletScreen> {
                 children: [500, 1000, 2000, 5000].map((amt) {
                   final isSel = selectedAmount == amt;
                   return GestureDetector(
-                    onTap: () => setModalState(() => selectedAmount = amt),
+                    onTap: isSubmitting ? null : () => setModalState(() => selectedAmount = amt),
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                       decoration: BoxDecoration(
@@ -82,33 +94,62 @@ class _WalletScreenState extends ConsumerState<WalletScreen> {
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.amber.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.amber.withValues(alpha: 0.35)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.verified_user_outlined, color: Colors.amber, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Online top-ups require verified payment gateway confirmation before wallet balance is credited.',
+                        style: GoogleFonts.poppins(fontSize: 11, color: Colors.amber.shade200),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
               SizedBox(
                 width: double.infinity,
                 height: 50,
                 child: ElevatedButton(
-                  onPressed: () {
-                    ref.read(walletProvider.notifier).topUp(selectedAmount.toDouble());
-                    try {
-                      ref.read(realtimeServiceProvider).emitToChannel('booking_updates', {
-                        'type': 'wallet_updated',
-                        'amount': selectedAmount,
-                      });
-                    } catch (_) {}
-                    Navigator.pop(ctx);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('₹$selectedAmount added to BYS Wallet successfully!'),
-                        backgroundColor: AppTheme.primaryGreen,
-                      ),
-                    );
-                  },
+                  onPressed: isSubmitting
+                      ? null
+                      : () async {
+                          setModalState(() => isSubmitting = true);
+                          final result = await ref
+                              .read(walletProvider.notifier)
+                              .topUp(selectedAmount.toDouble());
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(result.message),
+                              backgroundColor: result.success
+                                  ? AppTheme.primaryGreen
+                                  : Colors.orange.shade800,
+                            ),
+                          );
+                        },
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppTheme.primaryGreen,
                     foregroundColor: Colors.black,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   ),
-                  child: Text('Add ₹$selectedAmount via UPI', style: GoogleFonts.poppins(fontWeight: FontWeight.bold, fontSize: 15)),
+                  child: isSubmitting
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                        )
+                      : Text('Add ₹$selectedAmount via UPI', style: GoogleFonts.poppins(fontWeight: FontWeight.bold, fontSize: 15)),
                 ),
               ),
             ],

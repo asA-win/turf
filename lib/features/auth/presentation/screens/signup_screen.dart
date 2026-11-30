@@ -5,10 +5,9 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/providers/api_client.dart';
-import 'package:turf_app/core/services/session_manager.dart';
 import 'package:turf_app/core/widgets/country_code_picker.dart';
 import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
-import 'package:turf_app/features/auth/presentation/controllers/auth_providers.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_navigation.dart';
 
 class SignupScreen extends ConsumerStatefulWidget {
   final String? initialEmail;
@@ -154,6 +153,20 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
       return;
     }
 
+    final normalizedContact = normalizePhoneWithDialCode(
+      contact,
+      _selectedCountry.dialCode,
+    );
+    if (normalizedContact == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter a valid phone number (7–15 digits)'),
+          backgroundColor: AppTheme.errorRed,
+        ),
+      );
+      return;
+    }
+
     if (password != confirmPassword) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Passwords do not match')),
@@ -161,11 +174,11 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
       return;
     }
 
-    await ref.read(authControllerProvider.notifier).signUp(
+    final role = await ref.read(authControllerProvider.notifier).signUp(
       email, 
       password, 
       username, 
-      contact,
+      normalizedContact,
     );
     
     if (mounted) {
@@ -222,14 +235,15 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
           }
         },
         data: (_) async {
-          if (mounted) {
+          if (role == null) return;
+          final navigated = await navigateForAuthenticatedUser(context, ref);
+          if (navigated && mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text('✅ Account created successfully! Welcome to Turf!'),
                 backgroundColor: AppTheme.primaryGreen,
               ),
             );
-            context.go('/home');
           }
         },
       );
@@ -277,38 +291,7 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
           }
         },
         data: (_) async {
-          // Sync Google user with backend and acquire native JWT token
-          try {
-            final dio = ref.read(dioClientProvider);
-            final user = ref.read(authStateChangesProvider).valueOrNull;
-            if (user != null) {
-              await dio.post('/users/', data: {
-                'firebase_uid': user.uid,
-                'email': user.email ?? _emailController.text.trim(),
-                'full_name': user.displayName ?? _usernameController.text.trim(),
-                'phone': user.phoneNumber ?? '${_selectedCountry.dialCode} ${_contactController.text.trim()}',
-                'password': 'password123',
-              });
-
-              final res = await dio.post('/auth/login', data: {
-                'email': (user.email ?? _emailController.text.trim()).toLowerCase(),
-                'password': 'password123',
-              });
-              final newToken = res.data['access_token']?.toString();
-              if (newToken != null) {
-                await SessionManager.saveSession(
-                  token: newToken,
-                  email: user.email ?? _emailController.text.trim(),
-                  password: 'password123',
-                );
-              }
-            }
-          } catch (e) {
-            debugPrint('[GOOGLE SYNC NOTE] $e');
-          }
-          if (mounted) {
-            context.go('/home');
-          }
+          await navigateForAuthenticatedUser(context, ref);
         },
       );
     }

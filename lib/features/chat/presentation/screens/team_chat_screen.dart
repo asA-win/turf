@@ -67,7 +67,6 @@ class _TeamChatScreenState extends ConsumerState<TeamChatScreen> {
 
     try {
       ref.read(realtimeServiceProvider).sendMessage({
-        'sender': 'Me',
         'text': text,
       }, channelPath: 'chat/1');
     } catch (_) {}

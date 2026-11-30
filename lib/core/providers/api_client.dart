@@ -4,9 +4,18 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:turf_app/core/constants/api_constants.dart';
+import 'package:turf_app/core/providers/firebase_providers.dart';
 import 'package:turf_app/core/services/session_manager.dart';
 
 part 'api_client.g.dart';
+
+firebase_auth.FirebaseAuth? _resolveFirebaseAuth(Ref ref) {
+  try {
+    return ref.read(firebaseAuthProvider);
+  } catch (_) {
+    return null;
+  }
+}
 
 @riverpod
 Dio dioClient(Ref ref) {
@@ -22,32 +31,30 @@ Dio dioClient(Ref ref) {
   dio.interceptors.add(
     InterceptorsWrapper(
       onRequest: (options, handler) async {
-        final isUserRegistration = (options.path.endsWith('/users') ||
-                options.path.endsWith('/users/') ||
-                options.path == '/users/' ||
-                options.path == '/users') &&
-            options.method.toUpperCase() == 'POST';
-
         final isAuthOrPublic = options.path.contains('/auth/') ||
-            options.path.contains('check-availability') ||
-            isUserRegistration;
+            options.path.contains('check-availability');
 
-        if (!isAuthOrPublic) {
-          // 1. Check or automatically resolve native backend JWT
+        final hasAuthHeader = options.headers['Authorization'] != null &&
+            options.headers['Authorization'].toString().isNotEmpty;
+
+        if (!isAuthOrPublic && !hasAuthHeader) {
+          // 1. Check stored native backend JWT
           final token = await SessionManager.ensureBackendToken(dio: dio);
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
             return handler.next(options);
           }
 
-          // 2. Fallback to Firebase ID token if available
-          final user = firebase_auth.FirebaseAuth.instance.currentUser;
-          if (user != null) {
-            try {
+          // 2. Fallback to Firebase ID token if authenticated with Firebase
+          try {
+            final user = _resolveFirebaseAuth(ref)?.currentUser;
+            if (user != null) {
               final fbToken = await user.getIdToken();
-              options.headers['Authorization'] = 'Bearer $fbToken';
-            } catch (_) {}
-          }
+              if (fbToken != null && fbToken.trim().isNotEmpty) {
+                options.headers['Authorization'] = 'Bearer ${fbToken.trim()}';
+              }
+            }
+          } catch (_) {}
         }
 
         return handler.next(options);
@@ -56,27 +63,46 @@ Dio dioClient(Ref ref) {
         final url = e.requestOptions.uri.toString();
         final status = e.response?.statusCode;
         final isRetry = e.requestOptions.extra['is_token_retry'] == true;
-        final isUserRegistration = (url.endsWith('/users') || url.endsWith('/users/')) &&
-            e.requestOptions.method.toUpperCase() == 'POST';
         final isAuthOrPublic = url.contains('/auth/') ||
-            url.contains('check-availability') ||
-            isUserRegistration;
+            url.contains('check-availability');
 
-        // If 401 on non-auth endpoint and not already retried, refresh backend JWT
-        if (status == 401 && !isAuthOrPublic && !isRetry) {
-          debugPrint('401 detected at $url, refreshing native backend JWT token...');
-          try {
-            final newToken = await SessionManager.refreshBackendToken(dio: dio);
-            if (newToken != null && newToken.isNotEmpty) {
-              final options = e.requestOptions;
-              options.extra['is_token_retry'] = true;
-              options.headers['Authorization'] = 'Bearer $newToken';
-
-              final response = await dio.fetch(options);
-              return handler.resolve(response);
+        // Only handle confirmed 401 auth rejections on non-auth endpoints;
+        // never clear session on timeouts, network errors (status == null), or 5xx responses.
+        if (status == 401 && !isAuthOrPublic) {
+          final fbAuth = _resolveFirebaseAuth(ref);
+          if (!isRetry) {
+            final hadStoredJwt = SessionManager.hasActiveSession;
+            // Try safe Firebase ID token refresh first for Firebase-authenticated sessions
+            final fbToken = await SessionManager.refreshFirebaseIdToken(
+              firebaseAuth: fbAuth,
+            );
+            if (fbToken != null && fbToken.isNotEmpty) {
+              if (hadStoredJwt) {
+                await SessionManager.clearSession();
+              }
+              try {
+                final retryOptions = e.requestOptions;
+                retryOptions.extra['is_token_retry'] = true;
+                retryOptions.headers['Authorization'] = 'Bearer $fbToken';
+                final response = await dio.fetch(retryOptions);
+                return handler.resolve(response);
+              } on DioException catch (retryErr) {
+                return handler.next(retryErr);
+              } catch (_) {}
             }
-          } catch (retryError) {
-            debugPrint('Automatic JWT token refresh failed: $retryError');
+
+            // No Firebase refresh path -> backend JWT refresh returns null safely;
+            // clear the confirmed expired/revoked session so router redirects to /login.
+            await SessionManager.refreshBackendToken(dio: dio);
+            await SessionManager.clearSession();
+            try {
+              await fbAuth?.signOut();
+            } catch (_) {}
+          } else {
+            await SessionManager.clearSession();
+            try {
+              await fbAuth?.signOut();
+            } catch (_) {}
           }
         }
 

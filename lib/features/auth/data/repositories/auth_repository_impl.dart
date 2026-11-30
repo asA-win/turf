@@ -125,4 +125,18 @@ class AuthRepositoryImpl implements AuthRepository {
       return left(AuthFailure(e.toString()));
     }
   }
+
+  @override
+  Future<Either<Failure, UserCredential>> signInWithPhoneCredential(
+    PhoneAuthCredential credential,
+  ) async {
+    try {
+      final userCredential = await _auth.signInWithCredential(credential);
+      return right(userCredential);
+    } on FirebaseAuthException catch (e) {
+      return left(AuthFailure(e.message ?? 'Phone verification failed'));
+    } catch (e) {
+      return left(AuthFailure(e.toString()));
+    }
+  }
 }

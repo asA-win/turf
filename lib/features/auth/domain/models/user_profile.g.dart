@@ -12,6 +12,7 @@ UserProfile _$UserProfileFromJson(Map<String, dynamic> json) => UserProfile(
   email: json['email'] as String?,
   fullName: json['full_name'] as String?,
   role: json['role'] as String?,
+  ownerStatus: json['owner_status'] as String?,
   phone: json['phone'] as String?,
 );
 
@@ -22,5 +23,6 @@ Map<String, dynamic> _$UserProfileToJson(UserProfile instance) =>
       'email': instance.email,
       'full_name': instance.fullName,
       'role': instance.role,
+      'owner_status': instance.ownerStatus,
       'phone': instance.phone,
     };

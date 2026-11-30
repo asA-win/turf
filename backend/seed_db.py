@@ -1,10 +1,15 @@
 import asyncio
+import os
 from datetime import datetime, timedelta
 from app.db.session import AsyncSessionLocal
 from app.db.models import Turf, Slot, User, Offer, Tournament
 from sqlalchemy.future import select
 
 async def seed_data():
+    env = os.getenv("ENVIRONMENT", "development").strip().lower()
+    if env in ("production", "prod", "staging"):
+        raise RuntimeError("Demo data seeding is forbidden in production/staging environments.")
+
     from app.db.session import engine, Base
     import app.db.models
 
@@ -20,34 +25,27 @@ async def seed_data():
         if turfs_exist and tournaments_exist:
             return
 
-        async def get_or_create_user(email, full_name, firebase_uid, role, default_pw=None):
+        async def get_or_create_user(email, full_name, firebase_uid, role, env_password_key):
             from app.core.security import hash_password
             res = await session.execute(select(User).filter(User.email == email))
             user = res.scalar_one_or_none()
-            pw = default_pw or ("admin123" if role == "admin" else "owner123")
+            seed_pw = os.getenv(env_password_key, "").strip()
             if not user:
                 user = User(
                     email=email,
                     full_name=full_name,
                     firebase_uid=firebase_uid,
                     role=role,
-                    hashed_password=hash_password(pw),
+                    hashed_password=hash_password(seed_pw) if seed_pw else None,
                     is_verified=True
                 )
                 session.add(user)
                 await session.flush()
-            else:
-                if not user.hashed_password:
-                    user.hashed_password = hash_password(pw)
-                user.is_verified = True
-                user.role = role
-                session.add(user)
-                await session.flush()
             return user
 
-        admin_user = await get_or_create_user("admin@example.com", "System Admin", "admin_uid_123", "admin", "admin123")
-        owner_user = await get_or_create_user("owner@example.com", "Elite Turf Owner", "owner_uid_123", "owner", "owner123")
-        customer_user = await get_or_create_user("customer@example.com", "Demo Customer", "customer_uid_123", "user", "password123")
+        admin_user = await get_or_create_user("admin@example.com", "System Admin", "admin_uid_123", "admin", "SEED_ADMIN_PASSWORD")
+        owner_user = await get_or_create_user("owner@example.com", "Elite Turf Owner", "owner_uid_123", "owner", "SEED_OWNER_PASSWORD")
+        customer_user = await get_or_create_user("customer@example.com", "Demo Customer", "customer_uid_123", "user", "SEED_CUSTOMER_PASSWORD")
 
         async def get_or_create_turf(name, **kwargs):
             kwargs.pop("average_rating", None)

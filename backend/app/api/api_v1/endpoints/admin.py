@@ -14,7 +14,12 @@ from app.schemas.schemas import (
     AdminChangePasswordRequest,
     AdminAuditLogResponse
 )
-from app.core.security import get_current_user, hash_password, verify_password
+from app.core.security import (
+    get_current_user,
+    hash_password,
+    verify_password,
+    resolve_user_from_claims,
+)
 from app.core.websocket_manager import ws_manager
 import logging
 
@@ -27,22 +32,13 @@ async def get_current_admin(
     db: AsyncSession = Depends(get_db)
 ) -> User:
     """Validate that the requesting session belongs to an active Platform Administrator."""
-    email = current_user.get("email") or current_user.get("sub")
-    uid = current_user.get("uid")
-
-    query = select(User)
-    if email:
-        query = query.filter(User.email == email.lower())
-    elif uid:
-        query = query.filter(User.firebase_uid == uid)
-    else:
+    if not (current_user.get("uid") or current_user.get("user_id") or current_user.get("email") or current_user.get("sub")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing authentication credentials"
         )
 
-    res = await db.execute(query)
-    user = res.scalar_one_or_none()
+    user = await resolve_user_from_claims(db, current_user)
 
     if not user:
         raise HTTPException(status_code=404, detail="Administrator account not found")
@@ -201,14 +197,29 @@ async def approve_turf_registration(
     await db.commit()
     await db.refresh(turf)
 
-    # Broadcast real-time WebSocket event
-    await ws_manager.broadcast("booking_updates", {
+    # Broadcast targeted WebSocket events (private owner/admin status + public approved catalog update)
+    approval_event = {
         "type": "turf_approved",
         "turf_id": turf.id,
         "owner_id": turf.owner_id,
         "name": turf.name,
-        "status": "approved"
-    })
+        "status": "approved",
+    }
+    await ws_manager.broadcast_booking_update(
+        approval_event,
+        owner_id=turf.owner_id,
+        turf_id=turf.id,
+    )
+    if turf.owner_id:
+        await ws_manager.send_to_user(turf.owner_id, approval_event)
+    await ws_manager.broadcast_booking_update(
+        {
+            "type": "turf_created",
+            "turf_id": turf.id,
+            "name": turf.name,
+        },
+        public=True,
+    )
 
     logger.info(f"[ADMIN] Approved turf #{turf.id} ('{turf.name}') by admin #{admin.id}")
     return {
@@ -260,15 +271,22 @@ async def reject_turf_registration(
     db.add(audit)
     await db.commit()
 
-    # Broadcast real-time WebSocket event
-    await ws_manager.broadcast("booking_updates", {
+    # Broadcast rejection notice strictly to affected owner & admins
+    rejection_event = {
         "type": "turf_rejected",
         "turf_id": turf.id,
         "owner_id": turf.owner_id,
         "name": turf.name,
         "reason": reason,
-        "status": "rejected"
-    })
+        "status": "rejected",
+    }
+    await ws_manager.broadcast_booking_update(
+        rejection_event,
+        owner_id=turf.owner_id,
+        turf_id=turf.id,
+    )
+    if turf.owner_id:
+        await ws_manager.send_to_user(turf.owner_id, rejection_event)
 
     logger.info(f"[ADMIN] Rejected turf #{turf.id} ('{turf.name}'). Reason: {reason}")
     return {
@@ -353,11 +371,15 @@ async def update_owner_status(
     db.add(audit)
     await db.commit()
 
-    await ws_manager.broadcast("booking_updates", {
+    status_event = {
         "type": "owner_status_updated",
         "owner_id": owner_id,
-        "status": normalized_status
-    })
+        "status": normalized_status,
+    }
+    await ws_manager.broadcast_booking_update(status_event, owner_id=owner_id)
+    await ws_manager.send_to_user(owner_id, status_event)
+    if normalized_status in ("suspended", "rejected"):
+        await ws_manager.disconnect_user(owner_id, code=1008, reason="Account access restricted")
 
     return {
         "success": True,
@@ -393,6 +415,7 @@ async def change_admin_password(
         raise HTTPException(status_code=400, detail="New password must be at least 8 characters long.")
 
     admin.hashed_password = hash_password(req.new_password.strip())
+    admin.token_version = int(getattr(admin, "token_version", 1) or 1) + 1
     db.add(admin)
 
     audit = AdminAuditLog(
@@ -404,5 +427,6 @@ async def change_admin_password(
     )
     db.add(audit)
     await db.commit()
+    await ws_manager.disconnect_user(admin.id, code=1008, reason="Admin password changed")
 
     return {"success": True, "message": "Master administrator password changed successfully."}

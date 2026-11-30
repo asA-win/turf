@@ -1,6 +1,15 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import List, Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timezone
+
+
+def _normalize_naive_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Normalize timezone-aware datetimes to naive UTC for TIMESTAMP WITHOUT TIME ZONE columns."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 class TurfBase(BaseModel):
     name: str
@@ -41,7 +50,10 @@ class SlotBase(BaseModel):
     current_bookings: int = 0
 
 class SlotCreate(SlotBase):
-    pass
+    @field_validator("start_time", "end_time", mode="after")
+    @classmethod
+    def _normalize_slot_datetimes(cls, value: datetime) -> datetime:
+        return _normalize_naive_utc(value)  # type: ignore[return-value]
 
 class Slot(SlotBase):
     id: int
@@ -61,7 +73,7 @@ class UserBase(BaseModel):
     city: Optional[str] = None
 
 class UserCreate(UserBase):
-    firebase_uid: str
+    firebase_uid: Optional[str] = None
     password: Optional[str] = None
 
 class UserUpdate(BaseModel):
@@ -356,7 +368,7 @@ class TournamentRegistrationOut(BaseModel):
     team_name: str
     team_tag: Optional[str] = None
     captain_name: str
-    contact_phone: str
+    contact_phone: Optional[str] = None
     contact_email: Optional[str] = None
     emergency_contact: Optional[str] = None
     jersey_color: Optional[str] = None
@@ -496,7 +508,10 @@ class TournamentBase(BaseModel):
     organizer_name: Optional[str] = None
 
 class TournamentCreate(TournamentBase):
-    pass
+    @field_validator("start_date", "end_date", "registration_deadline", mode="after")
+    @classmethod
+    def _normalize_tournament_dates(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return _normalize_naive_utc(value)
 
 class TournamentUpdate(BaseModel):
     title: Optional[str] = None
@@ -518,6 +533,11 @@ class TournamentUpdate(BaseModel):
     status: Optional[str] = None
     contact_phone: Optional[str] = None
     organizer_name: Optional[str] = None
+
+    @field_validator("start_date", "end_date", "registration_deadline", mode="after")
+    @classmethod
+    def _normalize_tournament_dates(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return _normalize_naive_utc(value)
 
 class Tournament(TournamentBase):
     id: int

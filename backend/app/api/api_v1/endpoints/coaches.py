@@ -1,12 +1,17 @@
+import math
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from pydantic import BaseModel
-from typing import Optional
-from app.db.session import get_db
+
+from app.core.security import get_current_user, require_db_user, require_owner_or_admin
 from app.db.models import Coach
+from app.db.session import get_db
 
 router = APIRouter()
+
 
 class CoachCreate(BaseModel):
     full_name: str
@@ -14,6 +19,7 @@ class CoachCreate(BaseModel):
     rating: float = 4.8
     price_per_session: float
     image_url: Optional[str] = None
+
 
 @router.get("/")
 async def get_coaches(db: AsyncSession = Depends(get_db)):
@@ -34,9 +40,32 @@ async def get_coaches(db: AsyncSession = Depends(get_db)):
         coaches = result.scalars().all()
     return coaches
 
+
 @router.post("/")
-async def create_coach(coach_in: CoachCreate, db: AsyncSession = Depends(get_db)):
-    coach = Coach(**coach_in.model_dump())
+async def create_coach(
+    coach_in: CoachCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Create a coach listing (approved turf owners and administrators only)."""
+    require_owner_or_admin(await require_db_user(db, current_user))
+
+    full_name = (coach_in.full_name or "").strip()
+    role = (coach_in.role or "").strip()
+    if not full_name or not role:
+        raise HTTPException(status_code=400, detail="Coach full_name and role are required.")
+    if not math.isfinite(coach_in.rating) or coach_in.rating < 0.0 or coach_in.rating > 5.0:
+        raise HTTPException(status_code=400, detail="rating must be between 0.0 and 5.0.")
+    if not math.isfinite(coach_in.price_per_session) or coach_in.price_per_session <= 0:
+        raise HTTPException(status_code=400, detail="price_per_session must be greater than 0.")
+
+    coach = Coach(
+        full_name=full_name,
+        role=role,
+        rating=coach_in.rating,
+        price_per_session=coach_in.price_per_session,
+        image_url=coach_in.image_url.strip() if coach_in.image_url else None,
+    )
     db.add(coach)
     await db.commit()
     await db.refresh(coach)

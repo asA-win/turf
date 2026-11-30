@@ -683,4 +683,14 @@ class TournamentRepository extends ChangeNotifier {
     final tourn = getTournamentById(tournamentId);
     return List<Map<String, dynamic>>.from(tourn?['fixtures'] ?? []);
   }
+
+  /// Clear cached tournament lists, errors, and loading flags on logout/account switch
+  void clearUserState() {
+    _allTournaments = [];
+    _myTournaments = [];
+    _error = null;
+    _isLoadingAll = false;
+    _isLoadingMy = false;
+    notifyListeners();
+  }
 }

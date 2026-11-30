@@ -1,4 +1,5 @@
 import pytest
+import secrets
 from httpx import AsyncClient
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,17 +9,22 @@ from app.db.models import User, Turf, AdminAuditLog
 from app.core.security import hash_password, create_access_token
 
 @pytest.mark.asyncio
-async def test_admin_seeding_and_auth(async_client: AsyncClient, test_engine):
+async def test_admin_seeding_and_auth(async_client: AsyncClient, test_engine, monkeypatch):
     """Test super-admin authentication and access control."""
     from main import ensure_super_admin
+    test_admin_email = "admin.test@turfplatform.com"
+    test_admin_password = f"Adm!n_{secrets.token_hex(8)}"
+    monkeypatch.setenv("ADMIN_EMAIL", test_admin_email)
+    monkeypatch.setenv("ADMIN_PASSWORD", test_admin_password)
+
     TestingSessionLocal = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
     async with TestingSessionLocal() as session:
         await ensure_super_admin(session)
 
-    # Admin Login with initial credentials
+    # Admin Login with bootstrapped credentials
     login_res = await async_client.post("/api/v1/auth/login", json={
-        "email": "admin@turfplatform.com",
-        "password": "AdminMaster@2026!"
+        "email": test_admin_email,
+        "password": test_admin_password
     })
     assert login_res.status_code == 200, login_res.text
     admin_auth = login_res.json()
@@ -40,16 +46,21 @@ async def test_admin_seeding_and_auth(async_client: AsyncClient, test_engine):
     assert forbidden_res.status_code in (401, 403, 404)
 
 @pytest.mark.asyncio
-async def test_owner_registration_approval_and_isolation(async_client: AsyncClient, test_engine):
+async def test_owner_registration_approval_and_isolation(async_client: AsyncClient, test_engine, monkeypatch):
     """Test full owner registration, pending block, admin approval, and multi-tenant isolation."""
     from main import ensure_super_admin
+    test_admin_email = "admin.approval@turfplatform.com"
+    test_admin_password = f"Appr!_{secrets.token_hex(8)}"
+    monkeypatch.setenv("ADMIN_EMAIL", test_admin_email)
+    monkeypatch.setenv("ADMIN_PASSWORD", test_admin_password)
+
     TestingSessionLocal = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
     async with TestingSessionLocal() as session:
         await ensure_super_admin(session)
 
     admin_login = await async_client.post("/api/v1/auth/login", json={
-        "email": "admin@turfplatform.com",
-        "password": "AdminMaster@2026!"
+        "email": test_admin_email,
+        "password": test_admin_password
     })
     admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
 

@@ -37,6 +37,7 @@ class _FriendChatScreenState extends ConsumerState<FriendChatScreen> {
   String _currentStatus = 'Online';
   StreamSubscription<Map<String, dynamic>>? _wsSubscription;
   StreamSubscription<Map<String, dynamic>>? _channelSub;
+  String? _activeRoomChannel;
 
   late List<Map<String, dynamic>> _messages;
 
@@ -62,6 +63,11 @@ class _FriendChatScreenState extends ConsumerState<FriendChatScreen> {
   }
 
   String get _roomChannel {
+    final myId = ref.read(fetchUserProfileProvider).valueOrNull?.id;
+    if (myId != null && myId > 0 && widget.friendId != null && widget.friendId! > 0) {
+      final pair = [myId, widget.friendId!]..sort();
+      return 'dm_u${pair[0]}_u${pair[1]}';
+    }
     final myNorm = _getMyIdentifier().replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').toLowerCase();
     final otherRaw = (widget.friendUsername != null && widget.friendUsername!.trim().isNotEmpty)
         ? widget.friendUsername!
@@ -109,9 +115,12 @@ class _FriendChatScreenState extends ConsumerState<FriendChatScreen> {
         if (profile?.fullName != null && profile!.fullName!.trim().isNotEmpty) {
           SessionManager.setUsername(profile.fullName!.trim());
         }
+        if (_activeRoomChannel != _roomChannel) {
+          _initRealtime();
+        }
         _fetchHistory();
       }
-    }).catchError((_) {});
+    }).then<void>((_) {}, onError: (_) {});
   }
 
   Future<void> _fetchHistory() async {
@@ -208,8 +217,9 @@ class _FriendChatScreenState extends ConsumerState<FriendChatScreen> {
 
         _wsSubscription?.cancel();
         _channelSub?.cancel();
-        _wsSubscription = realtime.connectToChannel('chat/$_roomChannel').listen(handleIncoming);
-        _channelSub = realtime.connectToChannel('channel/$_roomChannel').listen(handleIncoming);
+        final room = _roomChannel;
+        _activeRoomChannel = room;
+        _wsSubscription = realtime.connectToChannel('chat/$room').listen(handleIncoming);
       } catch (e) {
         debugPrint('Friend chat realtime connection error: $e');
       }
@@ -244,8 +254,6 @@ class _FriendChatScreenState extends ConsumerState<FriendChatScreen> {
     final now = TimeOfDay.now();
     final timeStr = '${now.hourOfPeriod}:${now.minute.toString().padLeft(2, '0')} ${now.period == DayPeriod.am ? 'AM' : 'PM'}';
 
-    final myProfile = ref.read(fetchUserProfileProvider).valueOrNull;
-    final myId = myProfile?.id;
     final myName = _getMyIdentifier();
     final otherUsername = (widget.friendUsername ?? widget.friendName).trim().toLowerCase();
 
@@ -278,40 +286,18 @@ class _FriendChatScreenState extends ConsumerState<FriendChatScreen> {
       partnerId: widget.friendId,
     );
 
-    final payload = {
-      'id': localMsg['id'],
-      'room_id': _roomChannel,
-      'sender': myName,
-      'sender_name': myName,
-      'sender_id': myId,
-      'recipient_id': widget.friendId,
-      'recipient_username': otherUsername,
-      'text': text,
-      'time': timeStr,
-    };
-
-    // 2. Broadcast via WebSocket across room and recipient inbox
-    try {
-      final rt = ref.read(realtimeServiceProvider);
-      rt.sendMessage(payload, channelPath: 'chat/$_roomChannel');
-      rt.sendMessage(payload, channelPath: 'channel/$_roomChannel');
-      rt.sendMessage(payload, channelPath: 'channel/inbox_$otherUsername');
-      rt.sendMessage(payload, channelPath: 'chat_inbox');
-    } catch (e) {
-      debugPrint('[WS SEND ERROR] $e');
-    }
-
-    // 3. Persist to backend REST API
+    // 2. Persist via authenticated backend REST API (server authorizes & broadcasts to participants only)
     try {
       ref.read(dioClientProvider).post('/community/chat/send', data: {
         'room_id': _roomChannel,
-        'sender_name': myName,
-        'sender_id': myId,
-        'recipient_id': widget.friendId,
+        if (widget.friendId != null && widget.friendId! > 0) 'recipient_id': widget.friendId,
         'text': text,
-      }).catchError((err) {
-        debugPrint('[BACKEND SEND NOTE] $err');
-      });
+      }).then<void>(
+        (_) {},
+        onError: (err) {
+          debugPrint('[BACKEND SEND NOTE] $err');
+        },
+      );
     } catch (e) {
       debugPrint('[DIO SEND NOTE] $e');
     }

@@ -122,9 +122,11 @@ class _InAppMessagesScreenState extends ConsumerState<InAppMessagesScreen> {
       if (res.statusCode == 200 && res.data is List) {
         final serverChats = (res.data as List).map((e) {
           final m = Map<String, dynamic>.from(e as Map);
+          final rawPartnerId = m['partner_id'];
+          final partnerId = rawPartnerId is num ? rawPartnerId.toInt() : int.tryParse('${rawPartnerId ?? ''}');
           return {
-            'id': m['id'],
-            'friendId': m['id'],
+            'id': partnerId ?? m['id'],
+            'friendId': partnerId,
             'name': m['name'] ?? 'Friend',
             'username': m['username'] ?? 'friend',
             'msg': m['lastMsg'] ?? '',
@@ -351,8 +353,8 @@ class _InAppMessagesScreenState extends ConsumerState<InAppMessagesScreen> {
                                 context.push('/team-chat');
                               } else {
                                 context.push('/friend-chat', extra: {
-                                  'id': c['id'] ?? username.hashCode.abs(),
-                                  'friendId': c['id'] ?? username.hashCode.abs(),
+                                  'id': c['friendId'] ?? c['id'],
+                                  'friendId': c['friendId'],
                                   'name': displayName,
                                   'username': username,
                                   'avatar': hasAvatar ? avatar : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100',

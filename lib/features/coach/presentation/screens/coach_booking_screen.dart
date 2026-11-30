@@ -6,7 +6,7 @@ import 'package:turf_app/core/providers/api_client.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 
-final fetchCoachesProvider = FutureProvider<List<Map<String, dynamic>>>((ref) async {
+final fetchCoachesProvider = FutureProvider.autoDispose<List<Map<String, dynamic>>>((ref) async {
   final dio = ref.watch(dioClientProvider);
   final response = await dio.get('/coaches/');
   return (response.data as List).map((e) => Map<String, dynamic>.from(e)).toList();

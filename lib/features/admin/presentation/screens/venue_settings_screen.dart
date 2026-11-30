@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
 import 'package:turf_app/features/turf_details/data/repositories/turf_repository.dart';
 
 class VenueSettingsScreen extends ConsumerWidget {
@@ -46,7 +47,12 @@ class VenueSettingsScreen extends ConsumerWidget {
               _item(context, 'Live Booking Requests', Icons.notifications_active_outlined, () => context.push('/live-booking-requests')),
               const SizedBox(height: 24),
               TextButton(
-                onPressed: () => context.go('/login'),
+                onPressed: () async {
+                  await ref.read(authControllerProvider.notifier).logout();
+                  if (context.mounted) {
+                    context.go('/login');
+                  }
+                },
                 child: Text('Log Out Venue Account', style: GoogleFonts.poppins(color: Colors.red)),
               ),
             ],

@@ -46,8 +46,25 @@ async def test_get_stocks(async_client):
 
 
 @pytest.mark.asyncio
-async def test_get_match_stats(async_client):
+async def test_get_match_stats(async_client, test_engine):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.core.security import create_access_token
+    from app.db.models import User
+
+    async_session = async_sessionmaker(test_engine, expire_on_commit=False)
+    async with async_session() as session:
+        session.add(
+            User(
+                id=999,
+                firebase_uid="test_user_stats",
+                email="stats_user@test.com",
+                full_name="Stats User",
+                role="user",
+                is_verified=True,
+            )
+        )
+        await session.commit()
+
     token = create_access_token({"uid": "test_user_stats", "user_id": 999, "role": "user"})
     headers = {"Authorization": f"Bearer {token}"}
     create_res = await async_client.post(

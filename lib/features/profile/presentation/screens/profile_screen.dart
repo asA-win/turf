@@ -6,6 +6,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/widgets/bys_bottom_nav_bar.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
 import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 import 'package:turf_app/features/booking/data/repositories/booking_repository.dart';
 import 'package:turf_app/features/wallet/presentation/controllers/wallet_provider.dart';
@@ -469,7 +470,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                   border: Border.all(color: AppTheme.cardBorder),
                 ),
                 child: ListTile(
-                  onTap: () => context.go('/login'),
+                  onTap: () async {
+                    await ref.read(authControllerProvider.notifier).logout();
+                    if (context.mounted) {
+                      context.go('/login');
+                    }
+                  },
                   leading: const Icon(Icons.logout, color: AppTheme.errorRed),
                   title: Text(
                     'Logout',

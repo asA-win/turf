@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:turf_app/core/constants/api_constants.dart';
 import 'package:turf_app/core/services/session_manager.dart';
@@ -27,17 +28,13 @@ class MatchRepository extends ChangeNotifier {
     _fallbackDio!.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          final isUserRegistration = (options.path.endsWith('/users') ||
-                  options.path.endsWith('/users/') ||
-                  options.path == '/users/' ||
-                  options.path == '/users') &&
-              options.method.toUpperCase() == 'POST';
-
           final isAuthOrPublic = options.path.contains('/auth/') ||
-              options.path.contains('check-availability') ||
-              isUserRegistration;
+              options.path.contains('check-availability');
 
-          if (!isAuthOrPublic) {
+          final hasAuthHeader = options.headers['Authorization'] != null &&
+              options.headers['Authorization'].toString().isNotEmpty;
+
+          if (!isAuthOrPublic && !hasAuthHeader) {
             final token = await SessionManager.ensureBackendToken(dio: _fallbackDio!);
             if (token != null && token.isNotEmpty) {
               options.headers['Authorization'] = 'Bearer $token';
@@ -69,6 +66,7 @@ class MatchRepository extends ChangeNotifier {
 
   WebSocketChannel? _wsChannel;
   StreamSubscription? _wsSubscription;
+  Timer? _wsReconnectTimer;
   bool _isWsConnecting = false;
 
   List<Map<String, dynamic>> get allMatches => List.unmodifiable(_allMatches);
@@ -643,18 +641,64 @@ class MatchRepository extends ChangeNotifier {
     notifyListeners();
   }
 
+  String? _lastWsToken;
+  int _wsAuthFailures = 0;
+
+  Future<String?> _resolveScoreboardToken({bool forceRefresh = false}) async {
+    if (!forceRefresh) {
+      try {
+        final sessionToken = await SessionManager.getToken();
+        if (sessionToken != null && sessionToken.trim().isNotEmpty) {
+          return sessionToken.trim();
+        }
+      } catch (_) {}
+    }
+
+    try {
+      final fbUser = firebase_auth.FirebaseAuth.instance.currentUser;
+      if (fbUser != null) {
+        final fbToken = await fbUser.getIdToken(forceRefresh);
+        if (fbToken != null && fbToken.trim().isNotEmpty) {
+          return fbToken.trim();
+        }
+      }
+    } catch (_) {}
+
+    if (forceRefresh) {
+      try {
+        final refreshed = await SessionManager.refreshBackendToken();
+        if (refreshed != null && refreshed.trim().isNotEmpty) {
+          return refreshed.trim();
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
   /// Connect to WebSocket channel for live score and roster synchronization
-  void connectScoreboardWebSocket({int? currentUserId}) {
+  Future<void> connectScoreboardWebSocket({int? currentUserId, String? overrideToken}) async {
     if (_wsChannel != null || _isWsConnecting) return;
     _isWsConnecting = true;
 
     try {
+      final token = (overrideToken != null && overrideToken.isNotEmpty)
+          ? overrideToken
+          : await _resolveScoreboardToken();
+      if (token == null || token.isEmpty) {
+        debugPrint('[MATCH WS] Connection skipped: missing auth token');
+        return;
+      }
+
+      _lastWsToken = token;
       final wsUrl = Uri.parse('${ApiConstants.baseWsUrl}/scoreboard');
-      debugPrint('[MATCH WS] Connecting to $wsUrl ...');
-      _wsChannel = WebSocketChannel.connect(wsUrl);
+      debugPrint('[MATCH WS] Connecting to scoreboard WebSocket...');
+      _wsChannel = kIsWeb
+          ? WebSocketChannel.connect(wsUrl, protocols: ['bearer.$token'])
+          : IOWebSocketChannel.connect(wsUrl, headers: {'Authorization': 'Bearer $token'});
 
       _wsSubscription = _wsChannel?.stream.listen(
         (message) {
+          _wsAuthFailures = 0;
           try {
             final data = jsonDecode(message.toString());
             if (data is Map<String, dynamic>) {
@@ -669,7 +713,12 @@ class MatchRepository extends ChangeNotifier {
           _reconnectWs(currentUserId: currentUserId);
         },
         onDone: () {
-          debugPrint('[MATCH WS] Connection closed.');
+          final closeCode = _wsChannel?.closeCode;
+          debugPrint('[MATCH WS] Connection closed (code: $closeCode).');
+          if (closeCode == 1008) {
+            unawaited(_handleScoreboardAuthRejection(currentUserId: currentUserId));
+            return;
+          }
           _reconnectWs(currentUserId: currentUserId);
         },
       );
@@ -680,11 +729,59 @@ class MatchRepository extends ChangeNotifier {
     }
   }
 
+  Future<void> _handleScoreboardAuthRejection({int? currentUserId}) async {
+    _wsSubscription?.cancel();
+    _wsSubscription = null;
+    _wsChannel = null;
+    _wsAuthFailures += 1;
+    if (_wsAuthFailures > 1) return;
+
+    final freshToken = await _resolveScoreboardToken(forceRefresh: true);
+    if (freshToken == null || freshToken.isEmpty || freshToken == _lastWsToken) {
+      return;
+    }
+    await connectScoreboardWebSocket(currentUserId: currentUserId, overrideToken: freshToken);
+  }
+
+  @visibleForTesting
+  bool get hasActiveScoreboardSocket => _wsChannel != null;
+
+  @visibleForTesting
+  void attachTestScoreboardChannel(WebSocketChannel channel) {
+    _wsChannel = channel;
+  }
+
+  void disconnectScoreboardWebSocket() {
+    _wsReconnectTimer?.cancel();
+    _wsReconnectTimer = null;
+    _wsAuthFailures = 0;
+    _lastWsToken = null;
+    _wsSubscription?.cancel();
+    _wsSubscription = null;
+    try {
+      _wsChannel?.sink.close();
+    } catch (_) {}
+    _wsChannel = null;
+  }
+
+  /// Clear all user-scoped match state and disconnect live scoreboard WebSocket
+  void clearUserState() {
+    disconnectScoreboardWebSocket();
+    _allMatches = [];
+    _myMatches = [];
+    _error = null;
+    _isLoadingAll = false;
+    _isLoadingMy = false;
+    _isWsConnecting = false;
+    notifyListeners();
+  }
+
   void _reconnectWs({int? currentUserId}) {
     _wsSubscription?.cancel();
     _wsSubscription = null;
     _wsChannel = null;
-    Future.delayed(const Duration(seconds: 4), () {
+    _wsReconnectTimer?.cancel();
+    _wsReconnectTimer = Timer(const Duration(seconds: 4), () {
       connectScoreboardWebSocket(currentUserId: currentUserId);
     });
   }

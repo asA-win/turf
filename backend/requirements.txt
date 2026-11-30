@@ -10,6 +10,7 @@ firebase-admin
 PyJWT
 pydantic
 pydantic-settings
+argon2-cffi
 redis
 alembic
 cloudinary

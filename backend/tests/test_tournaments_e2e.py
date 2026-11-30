@@ -6,12 +6,36 @@ from httpx import AsyncClient, ASGITransport
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
 from main import app
 from app.core.security import create_access_token
+from app.db.models import User
+
 
 @pytest.mark.asyncio
-async def test_tournament_full_lifecycle_and_ownership(async_client):
+async def test_tournament_full_lifecycle_and_ownership(async_client, test_engine):
     client = async_client
+    async_session = async_sessionmaker(test_engine, expire_on_commit=False)
+    async with async_session() as session:
+        users = [
+            User(id=901, firebase_uid="test_user_a_uid_perm", email="user_a_perm@test.com", full_name="User A (Creator)", role="user", is_verified=True),
+            User(id=902, firebase_uid="test_user_b_uid_perm", email="user_b_perm@test.com", full_name="User B (Participant)", role="user", is_verified=True),
+            User(id=999, firebase_uid="extra_user_perm", email="extra_perm@test.com", full_name="Extra Player", role="user", is_verified=True),
+        ]
+        for i in range(2, 5):
+            users.append(
+                User(
+                    id=920 + i,
+                    firebase_uid=f"test_team_user_{i}_perm",
+                    email=f"team{i}_perm@test.com",
+                    full_name=f"Captain {i}",
+                    role="user",
+                    is_verified=True,
+                )
+            )
+        session.add_all(users)
+        await session.commit()
     if True:
         # 1. Create two test users (Creator A and Creator B / Participant B)
         token_a = create_access_token({

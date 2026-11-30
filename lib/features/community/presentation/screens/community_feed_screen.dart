@@ -148,7 +148,17 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
       });
 
       if (res.statusCode == 200 && res.data is List) {
-        final serverChats = (res.data as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        final serverChats = (res.data as List).map((e) {
+          final m = Map<String, dynamic>.from(e as Map);
+          final rawPartnerId = m['partner_id'];
+          final int? partnerId = rawPartnerId is num
+              ? rawPartnerId.toInt()
+              : int.tryParse('${rawPartnerId ?? ''}');
+          return <String, dynamic>{
+            ...m,
+            if (partnerId != null && partnerId > 0) 'friendId': partnerId,
+          };
+        }).toList();
         if (mounted && serverChats.isNotEmpty) {
           setState(() {
             friendsList = serverChats;
@@ -161,6 +171,7 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
               lastMsg: c['lastMsg'] ?? '',
               time: c['time'] ?? 'Just now',
               partnerAvatar: c['avatar'],
+              partnerId: c['friendId'] is int ? c['friendId'] as int : null,
             );
           }
         }
@@ -212,6 +223,7 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
           final m = Map<String, dynamic>.from(e as Map);
           return {
             'id': m['id'] ?? DateTime.now().millisecondsSinceEpoch,
+            'user_id': m['user_id'] is num ? (m['user_id'] as num).toInt() : null,
             'author': m['author'] ?? 'Alex Johnson',
             'role': 'Player',
             'avatar': 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=100',
@@ -519,16 +531,17 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
     );
   }
 
-  void _openChatWithAuthor(String author, String? avatar) {
+  void _openChatWithAuthor(String author, String? avatar, {int? authorId}) {
     final cleanUname = author.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').toLowerCase();
-    final dynamicId = cleanUname.hashCode.abs();
+    final int? realAuthorId = (authorId != null && authorId > 0) ? authorId : null;
+    final dynamicId = realAuthorId ?? cleanUname.hashCode.abs();
     final fallbackAvatar = (avatar != null && avatar.startsWith('http'))
         ? avatar
         : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100';
 
     final friendItem = {
       'id': dynamicId,
-      'friendId': dynamicId,
+      'friendId': realAuthorId,
       'name': author,
       'username': cleanUname,
       'role': 'Community Player',
@@ -601,10 +614,12 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
             // Backend REST call
             try {
               final dio = ref.read(apiClientProvider);
-              dio.post('/community/$postId/comments', data: {
-                'author': displayName,
-                'comment': text,
-              }).catchError((_) {});
+              unawaited(
+                dio.post('/community/$postId/comments', data: {
+                  'author': displayName,
+                  'comment': text,
+                }).then<void>((_) {}, onError: (_) {}),
+              );
             } catch (_) {}
           }
 
@@ -650,7 +665,11 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
                     TextButton.icon(
                       onPressed: () {
                         Navigator.pop(ctx);
-                        _openChatWithAuthor(post['author'], post['avatar']);
+                        _openChatWithAuthor(
+                          post['author'],
+                          post['avatar'],
+                          authorId: post['user_id'] is num ? (post['user_id'] as num).toInt() : null,
+                        );
                       },
                       icon: const Icon(Icons.chat_bubble_outline, size: 15, color: AppTheme.primaryGreen),
                       label: Text(
@@ -1130,13 +1149,18 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
                 final username = (friend['username'] ?? displayName.toLowerCase()).toString();
                 final avatar = (friend['avatar'] ?? '').toString().trim();
                 final hasAvatar = avatar.startsWith('http');
-                final dynamicId = friend['id'] ?? username.hashCode.abs();
+                final int? partnerId = friend['friendId'] is int
+                    ? friend['friendId'] as int
+                    : (friend['partner_id'] is num && (friend['partner_id'] as num).toInt() > 0)
+                        ? (friend['partner_id'] as num).toInt()
+                        : null;
+                final dynamicId = partnerId ?? friend['id'] ?? username.hashCode.abs();
 
                 return GestureDetector(
                   onTap: () {
                     context.push('/friend-chat', extra: {
                       'id': dynamicId,
-                      'friendId': dynamicId,
+                      'friendId': partnerId,
                       'name': displayName,
                       'username': username,
                       'avatar': hasAvatar ? avatar : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100',
@@ -1259,9 +1283,14 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
                     return ListTile(
                       contentPadding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
                       onTap: () {
+                        final int? partnerId = chat['friendId'] is int
+                            ? chat['friendId'] as int
+                            : (chat['partner_id'] is num && (chat['partner_id'] as num).toInt() > 0)
+                                ? (chat['partner_id'] as num).toInt()
+                                : null;
                         context.push('/friend-chat', extra: {
-                          'id': chat['id'] ?? username.hashCode.abs(),
-                          'friendId': chat['id'] ?? username.hashCode.abs(),
+                          'id': partnerId ?? chat['id'] ?? username.hashCode.abs(),
+                          'friendId': partnerId,
                           'name': displayName,
                           'username': username,
                           'avatar': hasAvatar ? avatar : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100',
@@ -1452,7 +1481,11 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
                 Row(
                   children: [
                     GestureDetector(
-                      onTap: () => _openChatWithAuthor(post['author'], post['avatar']),
+                      onTap: () => _openChatWithAuthor(
+                        post['author'],
+                        post['avatar'],
+                        authorId: post['user_id'] is num ? (post['user_id'] as num).toInt() : null,
+                      ),
                       child: CircleAvatar(
                         radius: 20,
                         backgroundColor: AppTheme.primaryGreen.withValues(alpha: 0.2),
@@ -1476,7 +1509,11 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: GestureDetector(
-                        onTap: () => _openChatWithAuthor(post['author'], post['avatar']),
+                        onTap: () => _openChatWithAuthor(
+                          post['author'],
+                          post['avatar'],
+                          authorId: post['user_id'] is num ? (post['user_id'] as num).toInt() : null,
+                        ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -1495,7 +1532,11 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
                     IconButton(
                       icon: const Icon(Icons.chat_bubble_outline_rounded, color: AppTheme.primaryGreen, size: 20),
                       tooltip: 'Message ${post['author']}',
-                      onPressed: () => _openChatWithAuthor(post['author'], post['avatar']),
+                      onPressed: () => _openChatWithAuthor(
+                        post['author'],
+                        post['avatar'],
+                        authorId: post['user_id'] is num ? (post['user_id'] as num).toInt() : null,
+                      ),
                     ),
                   ],
                 ),
@@ -1843,14 +1884,15 @@ class _CommunityUserSearchSheetState extends State<_CommunityUserSearchSheet> {
                                             (f) => (f['username'] ?? '').toString().toLowerCase() == rawQuery.toLowerCase(),
                                             orElse: () => <String, dynamic>{},
                                           );
-                                          final fallbackId = (directMatch['id'] is num)
-                                              ? (directMatch['id'] as num).toInt()
-                                              : (directMatch['friendId'] is num)
-                                                  ? (directMatch['friendId'] as num).toInt()
-                                                  : (rawQuery.isNotEmpty ? rawQuery.hashCode.abs() : 9999);
+                                          final int? realFallbackId = (directMatch['friendId'] is num && (directMatch['friendId'] as num).toInt() > 0)
+                                              ? (directMatch['friendId'] as num).toInt()
+                                              : (directMatch['partner_id'] is num && (directMatch['partner_id'] as num).toInt() > 0)
+                                                  ? (directMatch['partner_id'] as num).toInt()
+                                                  : null;
+                                          final fallbackId = realFallbackId ?? (rawQuery.isNotEmpty ? rawQuery.hashCode.abs() : 9999);
                                           final fallbackItem = {
                                             'id': fallbackId,
-                                            'friendId': fallbackId,
+                                            'friendId': realFallbackId,
                                             'name': directMatch['name'] ?? rawQuery,
                                             'username': rawQuery,
                                             'avatar': (directMatch['avatar'] != null && directMatch['avatar'].toString().startsWith('http'))
@@ -1914,12 +1956,15 @@ class _CommunityUserSearchSheetState extends State<_CommunityUserSearchSheet> {
                                 final avatar = (user['avatar'] ?? '').toString().trim();
                                 final hasValidAvatar = avatar.startsWith('http');
                                 final initial = name.characters.isNotEmpty ? name.characters.first.toUpperCase() : '?';
-                                final dynamicId = (user['id'] is num) ? (user['id'] as num).toInt() : username.hashCode.abs();
+                                final int? realUserId = (user['id'] is num && (user['id'] as num).toInt() > 0)
+                                    ? (user['id'] as num).toInt()
+                                    : null;
+                                final dynamicId = realUserId ?? username.hashCode.abs();
                                 final fallbackAvatar = hasValidAvatar ? avatar : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100';
 
                                 final friendItem = {
                                   'id': dynamicId,
-                                  'friendId': dynamicId,
+                                  'friendId': realUserId,
                                   'name': name,
                                   'username': username,
                                   'role': role,
@@ -2058,12 +2103,17 @@ class _CommunityUserSearchSheetState extends State<_CommunityUserSearchSheet> {
                                 final fHasAvatar = fAvatar.startsWith('http');
                                 final fInitial = fDisplay.characters.isNotEmpty ? fDisplay.characters.first.toUpperCase() : '?';
                                 final fUname = (f['username'] ?? fDisplay.toLowerCase()).toString();
-                                final dynamicId = f['id'] ?? fUname.hashCode.abs();
+                                final int? partnerId = f['friendId'] is int
+                                    ? f['friendId'] as int
+                                    : (f['partner_id'] is num && (f['partner_id'] as num).toInt() > 0)
+                                        ? (f['partner_id'] as num).toInt()
+                                        : null;
+                                final dynamicId = partnerId ?? f['id'] ?? fUname.hashCode.abs();
                                 final fallbackAvatar = fHasAvatar ? fAvatar : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=100';
 
                                 final friendItem = {
                                   'id': dynamicId,
-                                  'friendId': dynamicId,
+                                  'friendId': partnerId,
                                   'name': fDisplay,
                                   'username': fUname,
                                   'avatar': fallbackAvatar,

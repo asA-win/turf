@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -12,17 +13,26 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen> {
+  Timer? _navTimer;
+
   @override
   void initState() {
     super.initState();
     _navigateToNext();
   }
 
-  void _navigateToNext() async {
-    await Future.delayed(const Duration(seconds: 2));
-    if (mounted) {
-      context.go('/logo-animation');
-    }
+  @override
+  void dispose() {
+    _navTimer?.cancel();
+    super.dispose();
+  }
+
+  void _navigateToNext() {
+    _navTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        context.go('/logo-animation');
+      }
+    });
   }
 
   @override

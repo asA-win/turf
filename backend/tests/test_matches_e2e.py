@@ -5,12 +5,47 @@ from httpx import AsyncClient
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
 from app.core.security import create_access_token
+from app.db.models import User
 
 
 @pytest.mark.asyncio
-async def test_matches_full_lifecycle_and_ownership(async_client: AsyncClient):
+async def test_matches_full_lifecycle_and_ownership(async_client: AsyncClient, test_engine):
     client = async_client
+
+    async_session = async_sessionmaker(test_engine, expire_on_commit=False)
+    async with async_session() as session:
+        session.add_all(
+            [
+                User(
+                    id=801,
+                    firebase_uid="match_creator_a_uid",
+                    email="creator_a@turfmatches.com",
+                    full_name="Captain Alice",
+                    role="user",
+                    is_verified=True,
+                ),
+                User(
+                    id=802,
+                    firebase_uid="match_user_b_uid",
+                    email="player_b@turfmatches.com",
+                    full_name="Striker Bob",
+                    role="user",
+                    is_verified=True,
+                ),
+                User(
+                    id=803,
+                    firebase_uid="match_user_c_uid",
+                    email="spectator_c@turfmatches.com",
+                    full_name="Midfielder Charlie",
+                    role="user",
+                    is_verified=True,
+                ),
+            ]
+        )
+        await session.commit()
 
     # 1. Setup two authenticated test users
     token_a = create_access_token({

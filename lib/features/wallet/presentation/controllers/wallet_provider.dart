@@ -1,6 +1,17 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+
+class WalletTopUpResult {
+  final bool success;
+  final String message;
+
+  const WalletTopUpResult({
+    required this.success,
+    required this.message,
+  });
+}
 
 class WalletTransaction {
   final String title;
@@ -73,6 +84,7 @@ class WalletNotifier extends StateNotifier<WalletState> {
         );
       }).toList();
 
+      if (!mounted) return;
       state = state.copyWith(
         balance: balance,
         coins: coins,
@@ -90,30 +102,51 @@ class WalletNotifier extends StateNotifier<WalletState> {
     );
   }
 
-  Future<void> topUp(double amount) async {
-    final newTx = WalletTransaction(
-      title: 'Wallet Top-Up (UPI)',
-      date: 'Just now',
-      amount: '+₹${amount.toInt()}',
-      isCredit: true,
-    );
-    state = state.copyWith(
-      balance: state.balance + amount,
-      coins: state.coins + (amount * 0.1).toInt(),
-      transactions: [newTx, ...state.transactions],
-    );
+  Future<WalletTopUpResult> topUp(double amount) async {
+    if (amount <= 0) {
+      return const WalletTopUpResult(
+        success: false,
+        message: 'Enter a valid top-up amount.',
+      );
+    }
 
     try {
       final dio = ref.read(dioClientProvider);
-      final response = await dio.post('/users/wallet/add-money?amount=$amount');
+      final response = await dio.post(
+        '/users/wallet/add-money',
+        queryParameters: {'amount': amount},
+      );
       final newBalance = (response.data['balance'] as num?)?.toDouble();
       final newCoins = (response.data['coins'] as num?)?.toInt();
       if (newBalance != null) {
         state = state.copyWith(balance: newBalance, coins: newCoins ?? state.coins);
       }
+      await loadWallet();
+      return WalletTopUpResult(
+        success: true,
+        message: '₹${amount.toInt()} added to BYS Wallet successfully!',
+      );
+    } on DioException catch (e) {
+      debugPrint('[TOPUP WALLET ERROR] $e');
+      final data = e.response?.data;
+      final detail = data is Map ? data['detail']?.toString() : null;
+      return WalletTopUpResult(
+        success: false,
+        message: (detail != null && detail.isNotEmpty)
+            ? detail
+            : 'Online wallet top-up is unavailable until payment gateway verification is active.',
+      );
     } catch (e) {
       debugPrint('[TOPUP WALLET ERROR] $e');
+      return const WalletTopUpResult(
+        success: false,
+        message: 'Unable to complete wallet top-up right now.',
+      );
     }
+  }
+
+  void reset() {
+    state = const WalletState();
   }
 
   void deduct(double amount, String reason) {

@@ -7,6 +7,7 @@ import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
 import 'package:turf_app/features/turf_details/data/repositories/turf_repository.dart';
 
 class TurfOwnerDashboardScreen extends ConsumerStatefulWidget {
@@ -72,8 +73,13 @@ class _TurfOwnerDashboardScreenState extends ConsumerState<TurfOwnerDashboardScr
             onPressed: () => context.push('/live-booking-requests'),
           ),
           IconButton(
-            icon: const Icon(Icons.logout), 
-            onPressed: () => context.go('/login'),
+            icon: const Icon(Icons.logout),
+            onPressed: () async {
+              await ref.read(authControllerProvider.notifier).logout();
+              if (context.mounted) {
+                context.go('/login');
+              }
+            },
           ),
         ],
       ),

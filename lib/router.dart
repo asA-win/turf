@@ -1,6 +1,13 @@
+import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
+import 'package:turf_app/core/services/session_manager.dart';
+import 'package:turf_app/features/auth/domain/models/user_profile.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_navigation.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_providers.dart';
+import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 
 import 'package:turf_app/features/auth/presentation/screens/splash_screen.dart';
 import 'package:turf_app/features/auth/presentation/screens/logo_animation_screen.dart';
@@ -143,10 +150,148 @@ import 'package:turf_app/features/weather/presentation/screens/weather_screen.da
 
 part 'router.g.dart';
 
+const Set<String> _startupRoutes = {
+  '/',
+  '/logo-animation',
+  '/onboarding1',
+};
+
+const Set<String> _authEntryRoutes = {
+  '/onboarding2',
+  '/onboarding3',
+  '/welcome',
+  '/login',
+  '/signup',
+  '/otp-verification',
+};
+
+const Set<String> _authRedirectBounceRoutes = {
+  '/onboarding2',
+  '/onboarding3',
+  '/welcome',
+  '/login',
+};
+
+const Set<String> _staticInfoRoutes = {
+  '/language-selection',
+  '/theme-selection',
+  '/terms-conditions',
+  '/faqs',
+  '/about-us',
+};
+
+const Set<String> _adminOnlyRoutes = {
+  '/admin-dashboard',
+  '/analytics-dashboard',
+  '/admin/users',
+};
+
+const Set<String> _ownerOperationalRoutes = {
+  '/venue-owner-dashboard',
+  '/venue-calendar',
+  '/venue-earnings',
+  '/venue-reviews',
+  '/venue-settings',
+  '/addons-management',
+  '/live-booking-requests',
+  '/add-turf',
+};
+
+class RouterNotifier extends ChangeNotifier {
+  RouterNotifier(this._ref) {
+    SessionManager.sessionNotifier.addListener(notifyListeners);
+    _profileSub = _ref.listen<AsyncValue<UserProfile?>>(
+      fetchUserProfileProvider,
+      (_, __) => notifyListeners(),
+    );
+    try {
+      _authSub = _ref.listen<AsyncValue<firebase_auth.User?>>(
+        authStateChangesProvider,
+        (_, __) => notifyListeners(),
+      );
+    } catch (_) {}
+  }
+
+  final Ref _ref;
+  ProviderSubscription<AsyncValue<UserProfile?>>? _profileSub;
+  ProviderSubscription<AsyncValue<firebase_auth.User?>>? _authSub;
+
+  @override
+  void dispose() {
+    SessionManager.sessionNotifier.removeListener(notifyListeners);
+    _profileSub?.close();
+    _authSub?.close();
+    super.dispose();
+  }
+
+  String? redirect(BuildContext context, GoRouterState state) {
+    final location = state.matchedLocation;
+
+    if (_startupRoutes.contains(location) || _staticInfoRoutes.contains(location)) {
+      return null;
+    }
+
+    final hasStoredToken = SessionManager.hasActiveSession;
+    firebase_auth.User? fbUser;
+    try {
+      fbUser = _ref.read(authStateChangesProvider).valueOrNull;
+    } catch (_) {}
+    final hasSession = hasStoredToken || fbUser != null;
+
+    final profileAsync = _ref.read(fetchUserProfileProvider);
+    final profile = profileAsync.valueOrNull;
+
+    if (_authEntryRoutes.contains(location)) {
+      if (_authRedirectBounceRoutes.contains(location) &&
+          hasSession &&
+          !profileAsync.isLoading &&
+          profile != null) {
+        return destinationRouteForProfile(profile);
+      }
+      return null;
+    }
+
+    // All non-public routes require a verified active session (cached profile alone is insufficient)
+    if (!hasSession) {
+      return '/login';
+    }
+
+    if (profile == null) {
+      if (profileAsync.isLoading) {
+        return null;
+      }
+      return '/login';
+    }
+
+    final role = (profile.role ?? 'user').trim().toLowerCase();
+
+    if (_adminOnlyRoutes.contains(location)) {
+      if (role != 'admin') {
+        return destinationRouteForProfile(profile);
+      }
+      return null;
+    }
+
+    if (_ownerOperationalRoutes.contains(location)) {
+      if (!hasOwnerOperationalAccess(profile)) {
+        return '/home';
+      }
+      return null;
+    }
+
+    return null;
+  }
+}
+
 @riverpod
 GoRouter router(Ref ref) {
+  final notifier = RouterNotifier(ref);
+  ref.onDispose(notifier.dispose);
+
   return GoRouter(
     initialLocation: '/',
+    refreshListenable: notifier,
+    redirect: notifier.redirect,
     routes: [
       // 1. Logo / Splash / Onboarding
       GoRoute(path: '/', builder: (context, state) => const SplashScreen()),

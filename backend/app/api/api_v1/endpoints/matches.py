@@ -1,68 +1,50 @@
+from datetime import datetime
 import json
 import logging
-from datetime import datetime
-from typing import List, Optional, Dict, Any
+import math
+from typing import Any, Dict, List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import desc, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from app.db.session import get_db
+from app.core.security import (
+    get_current_user,
+    is_sqlite_session,
+    require_db_user,
+    sqlite_tx_guard,
+)
+from app.core.websocket_manager import ws_manager
 from app.db.models import Match, MatchParticipant, Turf, User
+from app.db.session import get_db
 from app.schemas.schemas import (
     Match as MatchSchema,
     MatchCreate,
-    MatchUpdate,
-    MatchScoreUpdate,
-    MatchTimelineEventCreate,
     MatchFinishRequest,
     MatchParticipant as MatchParticipantSchema,
     MatchParticipantCreate,
+    MatchScoreUpdate,
+    MatchTimelineEventCreate,
+    MatchUpdate,
 )
-from app.core.security import get_current_user
-from app.core.websocket_manager import ws_manager
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_ALLOWED_MATCH_CREATE_STATUSES = {"scheduled", "live"}
+_ALLOWED_MATCH_STATUSES = {"scheduled", "live", "completed", "cancelled"}
+_ALLOWED_SCORE_STATUSES = {"scheduled", "live", "completed"}
 
 
 async def get_current_user_obj(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ) -> User:
-    """Resolve and verify authenticated User database record from JWT or Firebase token."""
-    user_id = current_user.get("user_id")
-    uid = current_user.get("uid")
-    email = current_user.get("email") or current_user.get("sub")
-
-    user = None
-    if user_id:
-        res = await db.execute(select(User).filter(User.id == int(user_id)))
-        user = res.scalar_one_or_none()
-
-    if not user and uid:
-        res = await db.execute(select(User).filter(User.firebase_uid == str(uid)))
-        user = res.scalar_one_or_none()
-
-    if not user and email:
-        res = await db.execute(select(User).filter(User.email == str(email).lower()))
-        user = res.scalar_one_or_none()
-
-    if not user:
-        user = User(
-            firebase_uid=str(uid or f"user_{datetime.utcnow().timestamp()}"),
-            email=str(email or "user@example.com").lower(),
-            full_name=current_user.get("name") or "Turf Player",
-            role=current_user.get("role", "user"),
-            is_verified=True,
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
-
-    return user
+    """Resolve and verify authenticated User database record without auto-provisioning or trusting JWT roles."""
+    return await require_db_user(db, current_user)
 
 
 @router.get("/", response_model=List[MatchSchema])
@@ -149,9 +131,39 @@ async def create_match(
     db: AsyncSession = Depends(get_db),
 ):
     """Create a new match. Authenticated user is bound as creator permanently."""
+    max_players = match.max_players if match.max_players is not None else 10
+    if max_players < 2 or max_players > 100:
+        raise HTTPException(status_code=400, detail="max_players must be between 2 and 100.")
+    duration_minutes = match.duration_minutes if match.duration_minutes is not None else 60
+    if duration_minutes <= 0 or duration_minutes > 600:
+        raise HTTPException(status_code=400, detail="duration_minutes must be between 1 and 600.")
+    price_per_player = match.price_per_player if match.price_per_player is not None else 0.0
+    if not math.isfinite(price_per_player) or price_per_player < 0:
+        raise HTTPException(status_code=400, detail="price_per_player cannot be negative.")
+    clean_status = (match.status or "scheduled").strip().lower()
+    if clean_status not in _ALLOWED_MATCH_CREATE_STATUSES:
+        raise HTTPException(status_code=400, detail="Initial match status must be 'scheduled' or 'live'.")
+
+    if match.turf_id is not None:
+        if match.turf_id <= 0:
+            raise HTTPException(status_code=400, detail="Invalid turf_id.")
+        turf = (await db.execute(select(Turf).filter(Turf.id == match.turf_id))).scalar_one_or_none()
+        if not turf:
+            raise HTTPException(status_code=404, detail="Turf not found.")
+        if turf.status != "approved":
+            raise HTTPException(status_code=400, detail="Matches can only be hosted at approved venues.")
+
     match_dict = match.model_dump()
     match_dict["creator_id"] = current_user.id
     match_dict["current_players_count"] = 1
+    match_dict["team_a_score"] = 0
+    match_dict["team_b_score"] = 0
+    match_dict["status"] = clean_status
+    match_dict["mvp_player_name"] = None
+    match_dict["mvp_notes"] = None
+    match_dict["max_players"] = max_players
+    match_dict["duration_minutes"] = duration_minutes
+    match_dict["price_per_player"] = price_per_player
 
     db_match = Match(**match_dict)
     db.add(db_match)
@@ -159,12 +171,12 @@ async def create_match(
     await db.refresh(db_match)
     match_id = db_match.id
 
-    # Register the creator as the first participant (Team A captain / player)
+    host_name = (current_user.full_name or "").strip() or f"Player {current_user.id}"
     creator_participant = MatchParticipant(
         match_id=match_id,
         user_id=current_user.id,
         team="A",
-        player_name=current_user.full_name or "Match Host",
+        player_name=host_name,
         player_role="Host / Player",
         jersey_number="1",
     )
@@ -232,6 +244,26 @@ async def update_match(
         )
 
     update_data = match_update.model_dump(exclude_unset=True)
+    update_data.pop("current_players_count", None)
+    if "status" in update_data and update_data["status"] is not None:
+        next_status = str(update_data["status"]).strip().lower()
+        if next_status not in _ALLOWED_MATCH_STATUSES:
+            raise HTTPException(status_code=400, detail="Invalid match status.")
+        update_data["status"] = next_status
+    if "max_players" in update_data and update_data["max_players"] is not None:
+        if update_data["max_players"] < max(2, match.current_players_count or 1) or update_data["max_players"] > 100:
+            raise HTTPException(status_code=400, detail="Invalid max_players value.")
+    if "duration_minutes" in update_data and update_data["duration_minutes"] is not None:
+        if update_data["duration_minutes"] <= 0 or update_data["duration_minutes"] > 600:
+            raise HTTPException(status_code=400, detail="Invalid duration_minutes value.")
+    if "price_per_player" in update_data and update_data["price_per_player"] is not None:
+        if not math.isfinite(update_data["price_per_player"]) or update_data["price_per_player"] < 0:
+            raise HTTPException(status_code=400, detail="price_per_player cannot be negative.")
+    if "team_a_score" in update_data and update_data["team_a_score"] is not None and update_data["team_a_score"] < 0:
+        raise HTTPException(status_code=400, detail="Scores cannot be negative.")
+    if "team_b_score" in update_data and update_data["team_b_score"] is not None and update_data["team_b_score"] < 0:
+        raise HTTPException(status_code=400, detail="Scores cannot be negative.")
+
     for field, val in update_data.items():
         setattr(match, field, val)
 
@@ -286,47 +318,54 @@ async def join_match(
     current_user: User = Depends(get_current_user_obj),
     db: AsyncSession = Depends(get_db),
 ):
-    """Join an open match as a participant on Team A or Team B."""
-    result = await db.execute(select(Match).filter(Match.id == match_id))
-    match = result.scalar_one_or_none()
-    if not match:
-        raise HTTPException(status_code=404, detail="Match not found")
+    """Join an open match atomically as a participant on Team A or Team B."""
+    is_sqlite = is_sqlite_session(db)
+    raw_team = (participant_data.team or "A").strip().upper()
+    if raw_team not in ("A", "B"):
+        raise HTTPException(status_code=400, detail="Invalid team selection. Must be 'A' or 'B'.")
 
-    if match.status in ("completed", "cancelled"):
-        raise HTTPException(status_code=400, detail=f"Cannot join a {match.status} match")
+    async with sqlite_tx_guard(db, "matches"):
+        match_stmt = select(Match).filter(Match.id == match_id)
+        if not is_sqlite:
+            match_stmt = match_stmt.with_for_update()
+        match = (await db.execute(match_stmt)).scalar_one_or_none()
+        if not match:
+            raise HTTPException(status_code=404, detail="Match not found")
 
-    # Check if user already joined
-    existing = await db.execute(
-        select(MatchParticipant).filter(
-            MatchParticipant.match_id == match_id,
-            MatchParticipant.user_id == current_user.id,
+        if match.status in ("completed", "cancelled"):
+            raise HTTPException(status_code=400, detail=f"Cannot join a {match.status} match")
+
+        existing = await db.execute(
+            select(MatchParticipant).filter(
+                MatchParticipant.match_id == match_id,
+                MatchParticipant.user_id == current_user.id,
+            )
         )
-    )
-    if existing.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="You have already joined this match")
+        if existing.scalar_one_or_none():
+            raise HTTPException(status_code=400, detail="You have already joined this match")
 
-    if match.current_players_count >= match.max_players:
-        raise HTTPException(status_code=400, detail="Match is already full")
+        if (match.current_players_count or 0) >= (match.max_players or 10):
+            raise HTTPException(status_code=400, detail="Match is already full")
 
-    chosen_team = (participant_data.team or "A").upper()
-    if chosen_team not in ("A", "B"):
-        chosen_team = "A"
+        player_name = (
+            (participant_data.player_name or "").strip()
+            or (current_user.full_name or "").strip()
+            or f"Player {current_user.id}"
+        )
 
-    player_name = participant_data.player_name or current_user.full_name or current_user.email or f"Player {current_user.id}"
+        new_participant = MatchParticipant(
+            match_id=match_id,
+            user_id=current_user.id,
+            team=raw_team,
+            player_name=player_name,
+            player_role=(participant_data.player_role or "").strip() or "Player",
+            jersey_number=(participant_data.jersey_number or "").strip(),
+        )
+        db.add(new_participant)
 
-    new_participant = MatchParticipant(
-        match_id=match_id,
-        user_id=current_user.id,
-        team=chosen_team,
-        player_name=player_name,
-        player_role=participant_data.player_role or "Player",
-        jersey_number=participant_data.jersey_number or "",
-    )
-    db.add(new_participant)
-
-    match.current_players_count = (match.current_players_count or 0) + 1
-    await db.commit()
-    await db.refresh(new_participant)
+        match.current_players_count = (match.current_players_count or 0) + 1
+        await db.commit()
+        await db.refresh(new_participant)
 
     await ws_manager.broadcast("scoreboard", {
         "type": "participant_joined",
@@ -346,30 +385,37 @@ async def leave_match(
     db: AsyncSession = Depends(get_db),
 ):
     """Leave a match if registered as a participant."""
-    result = await db.execute(select(Match).filter(Match.id == match_id))
-    match = result.scalar_one_or_none()
-    if not match:
-        raise HTTPException(status_code=404, detail="Match not found")
+    is_sqlite = is_sqlite_session(db)
+    async with sqlite_tx_guard(db, "matches"):
+        match_stmt = select(Match).filter(Match.id == match_id)
+        if not is_sqlite:
+            match_stmt = match_stmt.with_for_update()
+        match = (await db.execute(match_stmt)).scalar_one_or_none()
+        if not match:
+            raise HTTPException(status_code=404, detail="Match not found")
 
-    if match.creator_id == current_user.id:
-        raise HTTPException(
-            status_code=400,
-            detail="The match creator cannot leave the match. You may delete the match instead.",
+        if match.status in ("completed", "cancelled"):
+            raise HTTPException(status_code=400, detail=f"Cannot leave a {match.status} match")
+
+        if match.creator_id == current_user.id:
+            raise HTTPException(
+                status_code=400,
+                detail="The match creator cannot leave the match. You may delete the match instead.",
+            )
+
+        res = await db.execute(
+            select(MatchParticipant).filter(
+                MatchParticipant.match_id == match_id,
+                MatchParticipant.user_id == current_user.id,
+            )
         )
+        participant = res.scalar_one_or_none()
+        if not participant:
+            raise HTTPException(status_code=404, detail="You are not registered in this match")
 
-    res = await db.execute(
-        select(MatchParticipant).filter(
-            MatchParticipant.match_id == match_id,
-            MatchParticipant.user_id == current_user.id,
-        )
-    )
-    participant = res.scalar_one_or_none()
-    if not participant:
-        raise HTTPException(status_code=404, detail="You are not registered in this match")
-
-    await db.delete(participant)
-    match.current_players_count = max(0, (match.current_players_count or 1) - 1)
-    await db.commit()
+        await db.delete(participant)
+        match.current_players_count = max(0, (match.current_players_count or 1) - 1)
+        await db.commit()
 
     await ws_manager.broadcast("scoreboard", {
         "type": "participant_left",
@@ -403,13 +449,22 @@ async def update_score(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Only the match creator can update the scoreboard",
         )
+    if match.status == "cancelled":
+        raise HTTPException(status_code=400, detail="Cannot update score for a cancelled match.")
 
     if score_update.team_a_score is not None:
+        if score_update.team_a_score < 0:
+            raise HTTPException(status_code=400, detail="team_a_score cannot be negative.")
         match.team_a_score = score_update.team_a_score
     if score_update.team_b_score is not None:
+        if score_update.team_b_score < 0:
+            raise HTTPException(status_code=400, detail="team_b_score cannot be negative.")
         match.team_b_score = score_update.team_b_score
     if score_update.status is not None:
-        match.status = score_update.status
+        next_status = score_update.status.strip().lower()
+        if next_status not in _ALLOWED_SCORE_STATUSES:
+            raise HTTPException(status_code=400, detail="Invalid score update status.")
+        match.status = next_status
     if score_update.scoreboard_state_json is not None:
         match.scoreboard_state_json = score_update.scoreboard_state_json
 
@@ -447,6 +502,15 @@ async def record_timeline_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Only the match creator can record timeline events",
         )
+    if match.status == "cancelled":
+        raise HTTPException(status_code=400, detail="Cannot record timeline events for a cancelled match.")
+
+    clean_event_type = (event.event_type or "").strip()
+    if not clean_event_type:
+        raise HTTPException(status_code=400, detail="event_type is required.")
+    clean_team = (event.team or "A").strip().upper()
+    if clean_team not in ("A", "B"):
+        raise HTTPException(status_code=400, detail="Timeline event team must be 'A' or 'B'.")
 
     events_list = []
     if match.timeline_events_json:
@@ -459,9 +523,9 @@ async def record_timeline_event(
 
     new_event_entry = {
         "id": len(events_list) + 1,
-        "event_type": event.event_type,
+        "event_type": clean_event_type,
         "minute": event.minute or f"{len(events_list) + 1}'",
-        "team": event.team or "A",
+        "team": clean_team,
         "player_name": event.player_name or "Player",
         "description": event.description or "",
         "score_snapshot": event.score_snapshot or f"{match.team_a_score} - {match.team_b_score}",
@@ -505,16 +569,23 @@ async def finish_match(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Only the match creator can conclude the match",
         )
+    if match.status == "cancelled":
+        raise HTTPException(status_code=400, detail="Cannot conclude a cancelled match.")
+
+    if finish_req.final_team_a_score is not None:
+        if finish_req.final_team_a_score < 0:
+            raise HTTPException(status_code=400, detail="final_team_a_score cannot be negative.")
+        match.team_a_score = finish_req.final_team_a_score
+    if finish_req.final_team_b_score is not None:
+        if finish_req.final_team_b_score < 0:
+            raise HTTPException(status_code=400, detail="final_team_b_score cannot be negative.")
+        match.team_b_score = finish_req.final_team_b_score
 
     match.status = "completed"
     if finish_req.mvp_player_name:
         match.mvp_player_name = finish_req.mvp_player_name
     if finish_req.mvp_notes:
         match.mvp_notes = finish_req.mvp_notes
-    if finish_req.final_team_a_score is not None:
-        match.team_a_score = finish_req.final_team_a_score
-    if finish_req.final_team_b_score is not None:
-        match.team_b_score = finish_req.final_team_b_score
 
     match.updated_at = datetime.utcnow()
     await db.commit()

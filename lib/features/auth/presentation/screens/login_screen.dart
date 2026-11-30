@@ -1,13 +1,13 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/providers/api_client.dart';
-import 'package:turf_app/core/services/session_manager.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/widgets/country_code_picker.dart';
 import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
-import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_navigation.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -41,7 +41,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         );
         return;
       }
-      final fullPhone = '${_selectedCountry.dialCode} $phone';
+      final fullPhone = normalizePhoneWithDialCode(
+        phone,
+        _selectedCountry.dialCode,
+      );
+      if (fullPhone == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Please enter a valid phone number (7–15 digits)'),
+            backgroundColor: AppTheme.errorRed,
+          ),
+        );
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Row(
@@ -63,26 +75,53 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       final result = await ref.read(authControllerProvider.notifier).sendOtpUnified(fullPhone);
       if (!mounted) return;
 
+      if (result['success'] != true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result['error']?.toString() ?? 'Failed to send verification code. Please try again.',
+            ),
+            backgroundColor: AppTheme.errorRed,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+        return;
+      }
+
+      if (result['autoVerified'] == true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('✅ Phone verified automatically!'),
+            backgroundColor: AppTheme.primaryGreen,
+            duration: Duration(seconds: 2),
+          ),
+        );
+        await navigateForAuthenticatedUser(context, ref);
+        return;
+      }
+
       final isFirebaseSms = result['method'] == 'firebase_sms';
       final verificationId = result['verificationId']?.toString();
-      final code = result['otp']?.toString() ?? '123456';
+      final devCode = result['otp']?.toString();
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             isFirebaseSms
                 ? '📲 Firebase SMS dispatched to $fullPhone!'
-                : '⚡ Verification code for $fullPhone: $code',
+                : (devCode != null && devCode.isNotEmpty
+                    ? '⚡ Dev verification code for $fullPhone: $devCode'
+                    : '📲 Verification code sent via SMS to $fullPhone!'),
           ),
           backgroundColor: AppTheme.primaryGreen,
           duration: const Duration(seconds: 4),
         ),
       );
 
-      // Navigate to OTP verification with the full international phone and real-time code
+      // Navigate to OTP verification with the full international phone
       context.push('/otp-verification', extra: {
         'phone': fullPhone,
-        'otp': code,
+        if (devCode != null && devCode.isNotEmpty) 'otp': devCode,
         'verificationId': verificationId,
         'isFirebase': isFirebaseSms,
       });
@@ -106,19 +145,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       final userRole = await ref.read(authControllerProvider.notifier).login(email, password);
       if (!mounted) return;
       if (userRole != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('✅ Login successful!'),
-            backgroundColor: AppTheme.primaryGreen,
-            duration: Duration(seconds: 1),
-          ),
-        );
-        if (userRole == 'admin') {
-          context.go('/analytics-dashboard');
-        } else if (userRole == 'owner') {
-          context.go('/venue-owner-dashboard');
-        } else {
-          context.go('/home');
+        final navigated = await navigateForAuthenticatedUser(context, ref);
+        if (navigated && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('✅ Login successful!'),
+              backgroundColor: AppTheme.primaryGreen,
+              duration: Duration(seconds: 1),
+            ),
+          );
         }
       } else {
         final state = ref.read(authControllerProvider);
@@ -198,16 +233,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         }
       },
       data: (_) async {
-        await SessionManager.ensureBackendToken();
-        final profile = await ref.read(fetchUserProfileProvider.future);
-        if (!mounted) return;
-        if (profile?.role == 'admin') {
-          context.go('/analytics-dashboard');
-        } else if (profile?.role == 'owner') {
-          context.go('/venue-owner-dashboard');
-        } else {
-          context.go('/home');
-        }
+        await navigateForAuthenticatedUser(context, ref);
       },
     );
   }
@@ -281,10 +307,21 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                 isSubmitting = false;
                                 step = 2;
                               });
-                            } catch (e) {
+                            } on DioException catch (e) {
+                              setModalState(() => isSubmitting = false);
+                              final detail = (e.response?.data is Map && e.response?.data['detail'] != null)
+                                  ? e.response!.data['detail'].toString()
+                                  : 'Unable to send recovery code. Please try again.';
+                              messenger.showSnackBar(
+                                SnackBar(content: Text(detail), backgroundColor: AppTheme.errorRed),
+                              );
+                            } catch (_) {
                               setModalState(() => isSubmitting = false);
                               messenger.showSnackBar(
-                                SnackBar(content: Text('Error: $e'), backgroundColor: AppTheme.errorRed),
+                                const SnackBar(
+                                  content: Text('Unable to send recovery code. Please try again.'),
+                                  backgroundColor: AppTheme.errorRed,
+                                ),
                               );
                             }
                           },
@@ -340,10 +377,21 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                                 ),
                               );
                               _passwordController.text = newPass;
-                            } catch (e) {
+                            } on DioException catch (e) {
+                              setModalState(() => isSubmitting = false);
+                              final detail = (e.response?.data is Map && e.response?.data['detail'] != null)
+                                  ? e.response!.data['detail'].toString()
+                                  : 'Password reset failed. Please verify your code.';
+                              messenger.showSnackBar(
+                                SnackBar(content: Text(detail), backgroundColor: AppTheme.errorRed),
+                              );
+                            } catch (_) {
                               setModalState(() => isSubmitting = false);
                               messenger.showSnackBar(
-                                SnackBar(content: Text('Reset failed: $e'), backgroundColor: AppTheme.errorRed),
+                                const SnackBar(
+                                  content: Text('Password reset failed. Please try again.'),
+                                  backgroundColor: AppTheme.errorRed,
+                                ),
                               );
                             }
                           },
@@ -642,51 +690,27 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 ],
               ),
               const SizedBox(height: 24),
-              // Social Auth Buttons Row
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: isLoading ? null : _loginWithGoogle,
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: AppTheme.cardBorder),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      icon: const Icon(Icons.g_mobiledata, color: Colors.white, size: 24),
-                      label: Text(
-                        'Google',
-                        style: GoogleFonts.poppins(
-                          color: AppTheme.textWhite,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+              // Social Auth Button
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: isLoading ? null : _loginWithGoogle,
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: AppTheme.cardBorder),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => context.go('/home'),
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: AppTheme.cardBorder),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      icon: const Icon(Icons.person_outline, color: AppTheme.primaryGreen, size: 20),
-                      label: Text(
-                        'Guest',
-                        style: GoogleFonts.poppins(
-                          color: AppTheme.primaryGreen,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+                  icon: const Icon(Icons.g_mobiledata, color: Colors.white, size: 24),
+                  label: Text(
+                    'Google',
+                    style: GoogleFonts.poppins(
+                      color: AppTheme.textWhite,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                ],
+                ),
               ),
               const SizedBox(height: 40),
               // Footer link

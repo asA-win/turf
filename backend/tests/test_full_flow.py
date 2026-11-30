@@ -1,34 +1,36 @@
 import pytest
 from datetime import datetime, timedelta
+from app.core.security import create_access_token
 from app.db.models import Turf, Slot
 
 @pytest.mark.asyncio
 async def test_full_auth_to_booking_flow(async_client, test_engine):
-    # Step 1: User Signup / Create profile
+    # Step 1: User Signup via /auth/register
     signup_payload = {
-        "firebase_uid": "test-user-uid-123",
         "email": "testuser@example.com",
+        "password": "TestUserPass!123",
         "full_name": "Test User",
         "phone": "+1234567890"
     }
-    signup_res = await async_client.post("/api/v1/users/", json=signup_payload)
+    signup_res = await async_client.post("/api/v1/auth/register", json=signup_payload)
     assert signup_res.status_code == 200, signup_res.text
-    user_data = signup_res.json()
-    assert user_data["firebase_uid"] == "test-user-uid-123"
+    auth_payload = signup_res.json()
+    user_data = auth_payload["user"]
     assert user_data["email"] == "testuser@example.com"
+    assert user_data["role"] == "user"
 
-    # Step 2: Get user profile (/me endpoint)
-    # create demo-user-id user to test /users/me with default get_current_user fallback
-    demo_user_payload = {
-        "firebase_uid": "demo-user-id",
-        "email": "user@example.com",
-        "full_name": "Demo User"
-    }
-    await async_client.post("/api/v1/users/", json=demo_user_payload)
+    # Issue real signed Bearer token for the authenticated user
+    auth_token = auth_payload["access_token"]
+    auth_headers = {"Authorization": f"Bearer {auth_token}"}
 
-    me_res = await async_client.get("/api/v1/users/me")
+    # Unauthenticated /users/me must be rejected with 401
+    unauth_me_res = await async_client.get("/api/v1/users/me")
+    assert unauth_me_res.status_code == 401
+
+    # Authenticated /users/me succeeds
+    me_res = await async_client.get("/api/v1/users/me", headers=auth_headers)
     assert me_res.status_code == 200
-    assert me_res.json()["firebase_uid"] == "demo-user-id"
+    assert me_res.json()["firebase_uid"] == user_data["firebase_uid"]
 
     # Step 3: Create a turf & slot in test DB
     from sqlalchemy.orm import sessionmaker
@@ -44,7 +46,8 @@ async def test_full_auth_to_booking_flow(async_client, test_engine):
             price_per_hour=1500.0,
             sport_types="Football,Cricket",
             image_url="https://example.com/turf.jpg",
-            amenities="Lighting,Parking,Water"
+            amenities="Lighting,Parking,Water",
+            status="approved"
         )
         session.add(turf)
         await session.commit()
@@ -75,13 +78,13 @@ async def test_full_auth_to_booking_flow(async_client, test_engine):
     assert slots_res.status_code == 200
     assert len(slots_res.json()) >= 1
 
-    # Step 6: Create Booking
+    # Step 6: Create Booking (requires auth header)
     booking_payload = {
         "turf_id": turf_id,
         "slot_id": slot_id,
         "booking_type": "full"
     }
-    booking_res = await async_client.post("/api/v1/bookings/", json=booking_payload)
+    booking_res = await async_client.post("/api/v1/bookings/", json=booking_payload, headers=auth_headers)
     assert booking_res.status_code == 200, booking_res.text
     booking_data = booking_res.json()
     assert booking_data["turf_id"] == turf_id
@@ -89,12 +92,12 @@ async def test_full_auth_to_booking_flow(async_client, test_engine):
     booking_id = booking_data["id"]
 
     # Step 7: Retrieve My Bookings
-    my_bookings_res = await async_client.get("/api/v1/bookings/my-bookings")
+    my_bookings_res = await async_client.get("/api/v1/bookings/my-bookings", headers=auth_headers)
     assert my_bookings_res.status_code == 200
     my_bookings = my_bookings_res.json()
     assert any(b["id"] == booking_id for b in my_bookings)
 
     # Step 8: Cancel Booking
-    cancel_res = await async_client.post(f"/api/v1/bookings/{booking_id}/cancel")
+    cancel_res = await async_client.post(f"/api/v1/bookings/{booking_id}/cancel", headers=auth_headers)
     assert cancel_res.status_code == 200
     assert cancel_res.json()["message"] == "Booking cancelled successfully"

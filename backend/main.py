@@ -1,11 +1,12 @@
 import os
 import logging
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.api_v1.api import api_router
-from app.db.session import engine, Base
+from app.db.session import engine, Base, get_db
 import app.db.models # Ensure models are loaded
 
 logging.basicConfig(level=logging.INFO)
@@ -38,6 +39,7 @@ async def run_auto_migrations():
                     ("rejection_reason", "VARCHAR"),
                     ("business_name", "VARCHAR"),
                     ("city", "VARCHAR"),
+                    ("token_version", "INTEGER NOT NULL DEFAULT 1"),
                     ("created_at", "TIMESTAMP"),
                 ]
                 for col_name, col_type in user_additions:
@@ -47,6 +49,10 @@ async def run_auto_migrations():
                             logger.info(f"SQLite auto-migration: Added users.{col_name}")
                         except Exception as e:
                             logger.debug(f"SQLite user col add note ({col_name}): {e}")
+                try:
+                    await conn.execute(text("UPDATE users SET token_version = 1 WHERE token_version IS NULL"))
+                except Exception as e:
+                    logger.debug(f"SQLite token_version backfill note: {e}")
             except Exception as e:
                 logger.debug(f"SQLite users pragma note: {e}")
 
@@ -189,6 +195,56 @@ async def run_auto_migrations():
                     """))
                 except Exception as e:
                     logger.debug(f"SQLite direct_messages table note: {e}")
+
+                try:
+                    otp_cols_res = await conn.execute(text("PRAGMA table_info(otp_codes)"))
+                    otp_cols = {row[1] for row in otp_cols_res.fetchall()}
+                    otp_additions = [
+                        ("purpose", "VARCHAR DEFAULT 'login'"),
+                        ("attempts", "INTEGER DEFAULT 0"),
+                        ("locked_until", "TIMESTAMP"),
+                    ]
+                    for col_name, col_type in otp_additions:
+                        if col_name not in otp_cols:
+                            try:
+                                await conn.execute(text(f"ALTER TABLE otp_codes ADD COLUMN {col_name} {col_type}"))
+                                logger.info(f"SQLite auto-migration: Added otp_codes.{col_name}")
+                            except Exception as e:
+                                logger.debug(f"SQLite otp_codes col add note ({col_name}): {e}")
+                except Exception as e:
+                    logger.debug(f"SQLite otp_codes pragma note: {e}")
+
+                sqlite_new_table_statements = [
+                    """CREATE TABLE IF NOT EXISTS stock_holdings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id),
+                        stock_id INTEGER NOT NULL REFERENCES stock_shares(id) ON DELETE CASCADE,
+                        shares_owned INTEGER NOT NULL DEFAULT 0 CHECK (shares_owned >= 0),
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT uq_stock_holding_user_stock UNIQUE (user_id, stock_id)
+                    )""",
+                    "CREATE INDEX IF NOT EXISTS ix_stock_holdings_user_id ON stock_holdings (user_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_stock_holdings_stock_id ON stock_holdings (stock_id)",
+                    """CREATE TABLE IF NOT EXISTS team_members (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                        user_id INTEGER REFERENCES users(id),
+                        member_name VARCHAR NOT NULL,
+                        role VARCHAR NOT NULL DEFAULT 'Player',
+                        status VARCHAR NOT NULL DEFAULT 'invited',
+                        invited_by INTEGER REFERENCES users(id),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT uq_team_member_team_user UNIQUE (team_id, user_id)
+                    )""",
+                    "CREATE INDEX IF NOT EXISTS ix_team_members_team_id ON team_members (team_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_team_members_user_id ON team_members (user_id)",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_team_member_guest_name ON team_members (team_id, LOWER(member_name)) WHERE user_id IS NULL",
+                ]
+                for stmt in sqlite_new_table_statements:
+                    try:
+                        await conn.execute(text(stmt))
+                    except Exception as e:
+                        logger.debug(f"SQLite additive table/index note: {e}")
             except Exception as e:
                 logger.debug(f"SQLite auxiliary pragma note: {e}")
         else:
@@ -200,6 +256,8 @@ async def run_auto_migrations():
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS rejection_reason VARCHAR",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS business_name VARCHAR",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1",
+                "UPDATE users SET token_version = 1 WHERE token_version IS NULL",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
                 "ALTER TABLE turfs ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id)",
                 "ALTER TABLE turfs ADD COLUMN IF NOT EXISTS pitch_info VARCHAR DEFAULT '1 Nets'",
@@ -277,49 +335,90 @@ async def run_auto_migrations():
                     message TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )""",
+                "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS purpose VARCHAR DEFAULT 'login'",
+                "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0",
+                "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP",
+                """CREATE TABLE IF NOT EXISTS stock_holdings (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    stock_id INTEGER NOT NULL REFERENCES stock_shares(id) ON DELETE CASCADE,
+                    shares_owned INTEGER NOT NULL DEFAULT 0 CHECK (shares_owned >= 0),
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT uq_stock_holding_user_stock UNIQUE (user_id, stock_id)
+                )""",
+                "CREATE INDEX IF NOT EXISTS ix_stock_holdings_user_id ON stock_holdings (user_id)",
+                "CREATE INDEX IF NOT EXISTS ix_stock_holdings_stock_id ON stock_holdings (stock_id)",
+                """CREATE TABLE IF NOT EXISTS team_members (
+                    id SERIAL PRIMARY KEY,
+                    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                    user_id INTEGER REFERENCES users(id),
+                    member_name VARCHAR NOT NULL,
+                    role VARCHAR NOT NULL DEFAULT 'Player',
+                    status VARCHAR NOT NULL DEFAULT 'invited',
+                    invited_by INTEGER REFERENCES users(id),
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT uq_team_member_team_user UNIQUE (team_id, user_id)
+                )""",
+                "CREATE INDEX IF NOT EXISTS ix_team_members_team_id ON team_members (team_id)",
+                "CREATE INDEX IF NOT EXISTS ix_team_members_user_id ON team_members (user_id)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_team_member_guest_name ON team_members (team_id, LOWER(member_name)) WHERE user_id IS NULL",
             ]
             for stmt in migration_statements:
                 try:
-                    await conn.execute(text(stmt))
+                    async with conn.begin_nested():
+                        await conn.execute(text(stmt))
                 except Exception as e:
                     logger.debug(f"Migration note ({stmt}): {e}")
 
 async def ensure_super_admin(db_session=None):
-    """Ensure platform super-admin account exists with master credentials."""
+    """Bootstrap initial super-admin account once from env vars without ever overwriting existing passwords."""
     from app.db.session import AsyncSessionLocal
     from app.db.models import User
+    from app.core.config import settings
     from app.core.security import hash_password
     from sqlalchemy.future import select
 
-    admin_email = os.getenv("ADMIN_EMAIL", "admin@turfplatform.com").strip().lower()
-    admin_password = os.getenv("ADMIN_PASSWORD", "AdminMaster@2026!")
+    admin_email = (os.getenv("ADMIN_EMAIL") or settings.ADMIN_EMAIL or "").strip().lower()
+    admin_password = (os.getenv("ADMIN_PASSWORD") or settings.ADMIN_PASSWORD or "").strip()
+
+    if not admin_email or not admin_password:
+        logger.info("ADMIN_EMAIL/ADMIN_PASSWORD not set; skipping super-admin bootstrap.")
+        return
 
     async def _seed(session):
-        # Guarantee both master emails have admin access
-        admin_emails = list({admin_email, "admin@turfplatform.com", "admin@example.com"})
-        for email_addr in admin_emails:
-            res = await session.execute(select(User).filter(User.email == email_addr))
-            admin = res.scalar_one_or_none()
-            if not admin:
-                admin = User(
-                    email=email_addr,
-                    full_name="Platform Super Admin",
-                    firebase_uid=f"admin_{email_addr.replace('@', '_').replace('.', '_')}",
-                    role="admin",
-                    hashed_password=hash_password(admin_password),
-                    owner_status="approved",
-                    is_verified=True
-                )
-                session.add(admin)
-                await session.commit()
-                logger.info(f"Super-admin seeded: {email_addr}")
-            else:
+        res = await session.execute(select(User).filter(User.email == admin_email))
+        admin = res.scalar_one_or_none()
+        if not admin:
+            admin = User(
+                email=admin_email,
+                full_name="Platform Super Admin",
+                firebase_uid=f"admin_{admin_email.replace('@', '_').replace('.', '_')}",
+                role="admin",
+                hashed_password=hash_password(admin_password),
+                owner_status="approved",
+                is_verified=True
+            )
+            session.add(admin)
+            await session.commit()
+            logger.info(f"Super-admin bootstrapped: {admin_email}")
+        else:
+            # Preserve existing administrator password across restarts.
+            changed = False
+            if admin.role != "admin":
                 admin.role = "admin"
+                changed = True
+            if not admin.is_verified:
                 admin.is_verified = True
+                changed = True
+            if admin.owner_status != "approved":
                 admin.owner_status = "approved"
+                changed = True
+            if not admin.hashed_password:
                 admin.hashed_password = hash_password(admin_password)
+                changed = True
+            if changed:
                 await session.commit()
-                logger.info(f"Super-admin account verified: {email_addr}")
+            logger.info(f"Super-admin verified without modifying password: {admin_email}")
 
     if db_session is not None:
         try:
@@ -337,6 +436,10 @@ async def ensure_super_admin(db_session=None):
 async def on_startup():
     import sys
     import asyncio
+    from app.core.config import settings
+
+    settings.validate_required_secrets()
+
     if "pytest" in sys.modules:
         logger.info("Running under pytest: skipping startup DB auto-migration loop.")
         return
@@ -351,12 +454,13 @@ async def on_startup():
             await run_auto_migrations()
             await ensure_super_admin()
             logger.info("Database tables and column migrations completed successfully.")
-            try:
-                from seed_db import seed_data
-                await seed_data()
-                logger.info("Production data seeded successfully.")
-            except Exception as seed_err:
-                logger.warning(f"Seed data notice: {seed_err}")
+            if not settings.is_production() and settings.ENABLE_DEMO_SEED:
+                try:
+                    from seed_db import seed_data
+                    await seed_data()
+                    logger.info("Development demo data seeded successfully.")
+                except Exception as seed_err:
+                    logger.warning(f"Seed data notice: {seed_err}")
             break
         except Exception as e:
             logger.warning(f"Database connection attempt {attempt}/3 failed: {e}. Retrying in 1s...")
@@ -368,14 +472,28 @@ async def on_startup():
                 raise
             await asyncio.sleep(1)
 
+def build_cors_options(cfg=None) -> dict:
+    """Build strict CORS middleware options without wildcard origins + credentials."""
+    from app.core.config import settings as default_settings
+    active_settings = cfg or default_settings
+    origins = [o for o in active_settings.get_allowed_origins() if o != "*"]
+    allow_origin_regex = None
+
+    # Allow local Flutter Web / localhost ports in non-production when ALLOWED_ORIGINS is omitted
+    if not active_settings.is_production() and not origins:
+        allow_origin_regex = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+
+    return {
+        "allow_origins": origins,
+        "allow_origin_regex": allow_origin_regex,
+        "allow_credentials": True,
+        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        "allow_headers": ["Authorization", "Content-Type", "Accept"],
+    }
+
+
 # Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, **build_cors_options())
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -385,6 +503,7 @@ async def log_requests(request: Request, call_next):
     logger.info(f"Incoming Request: {request.method} {request.url}")
     try:
         response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
         if response.status_code >= 400:
             logger.error(f"Error Response: {response.status_code} for {request.url}")
         return response
@@ -402,22 +521,17 @@ def root():
 def health():
     return {"status": "ok", "app": "Turf App API"}
 
-@app.get("/api/v1/system/migrate")
-async def system_migrate():
-    await run_auto_migrations()
-    try:
-        from seed_db import seed_data
-        await seed_data()
-        return {"status": "ok", "message": "Schema auto-migrated and seed verified"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
 
-@app.get("/api/v1/system/seed")
-async def system_seed():
+@app.get("/ready")
+async def readiness(db: AsyncSession = Depends(get_db)):
+    """Verify database connectivity before marking the instance ready for traffic."""
     try:
-        from seed_db import seed_data
-        await seed_data()
-        return {"status": "ok", "message": "Data seeded successfully"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+        await db.execute(text("SELECT 1"))
+        return {"status": "ready", "database": "connected"}
+    except Exception:
+        logger.exception("Readiness check failed: database unreachable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        )
 

@@ -47,11 +47,16 @@ app.*.map.json
 # Python / Backend
 backend/venv/
 backend/.env
+backend/.env.*
+!backend/.env.example
 backend/__pycache__/
 backend/*.json
+*firebase-adminsdk*.json
 *.py[cod]
 *$py.class
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
@@ -62,6 +67,8 @@ dist/
 *.db
 *.sqlite
 *.sqlite3
+backend/uploads/
+backend/.pytest_cache/
 *.apk
 *.aab
 scratch/

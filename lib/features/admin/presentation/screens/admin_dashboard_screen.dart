@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
 import 'package:turf_app/features/turf_details/domain/models/turf.dart';
 import 'package:turf_app/features/turf_details/data/repositories/turf_repository.dart';
 import 'package:turf_app/core/providers/api_client.dart';
@@ -72,8 +73,13 @@ class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> {
             onPressed: () => context.push('/live-booking-requests'),
           ),
           IconButton(
-            icon: const Icon(Icons.logout), 
-            onPressed: () => context.go('/login'),
+            icon: const Icon(Icons.logout),
+            onPressed: () async {
+              await ref.read(authControllerProvider.notifier).logout();
+              if (context.mounted) {
+                context.go('/login');
+              }
+            },
           ),
         ],
       ),

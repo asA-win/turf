@@ -1,9 +1,12 @@
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/features/parking/presentation/screens/parking_screen.dart';
 import 'package:turf_app/features/admin/presentation/screens/live_booking_requests_screen.dart';
 import 'package:turf_app/features/admin/presentation/screens/venue_calendar_screen.dart';
@@ -15,10 +18,73 @@ import 'package:turf_app/features/home/presentation/screens/active_matches_scree
 import 'package:turf_app/features/stocks/presentation/screens/stock_shares_screen.dart';
 import 'package:turf_app/features/team/presentation/screens/team_dashboard_screen.dart';
 
+class FakeRealtimeService implements RealtimeService {
+  @override
+  Stream<Map<String, dynamic>> subscribeToChannel(String path) => const Stream.empty();
+
+  @override
+  Stream<Map<String, dynamic>> connectToChannel(String path) => const Stream.empty();
+
+  @override
+  void sendMessage(Map<String, dynamic> message, {String? channelPath}) {}
+
+  @override
+  void emit(String channelPath, Map<String, dynamic> message) {}
+
+  @override
+  void emitToChannel(String channelPath, Map<String, dynamic> message) {}
+
+  @override
+  bool isConnected(String path) => false;
+
+  @override
+  void disconnectChannel(String path) {}
+
+  @override
+  void disconnectAll() {}
+
+  @override
+  void reconnectAll() {}
+
+  @override
+  void dispose() {}
+}
+
 class MockAdapter implements HttpClientAdapter {
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
-    return ResponseBody.fromString('[]', 200, headers: {
+    String body = '[]';
+
+    if (options.path.contains('/matches/')) {
+      body = jsonEncode([
+        {
+          'id': 1,
+          'sport_type': 'Football',
+          'venue_name': 'Play Arena',
+          'location': 'Bengaluru',
+          'team_a_name': 'Turf Titans',
+          'team_b_name': 'Metro FC',
+          'team_a_score': 2,
+          'team_b_score': 1,
+          'status': 'live',
+          'current_players_count': 10,
+        },
+      ]);
+    } else if (options.path.contains('/community/chat/conversations')) {
+      body = jsonEncode([
+        {
+          'id': 1,
+          'name': 'Rahul Sharma',
+          'username': 'rahul_sharma',
+          'lastMsg': 'See you at the turf!',
+          'time': '2m ago',
+          'unread': 1,
+          'avatar': '',
+        },
+      ]);
+    }
+
+    return ResponseBody.fromString(body, 200, headers: {
       Headers.contentTypeHeader: [Headers.jsonContentType],
     });
   }
@@ -40,6 +106,12 @@ Dio createMockDio() {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
   testWidgets('ParkingScreen renders with IOT LIVE status badge', (WidgetTester tester) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -108,6 +180,7 @@ void main() {
       ProviderScope(
         overrides: [
           dioClientProvider.overrideWith((ref) => createMockDio()),
+          realtimeServiceProvider.overrideWith((ref) => FakeRealtimeService()),
         ],
         child: const MaterialApp(
           home: ActiveMatchesScreen(),
@@ -218,6 +291,7 @@ void main() {
       ProviderScope(
         overrides: [
           dioClientProvider.overrideWith((ref) => createMockDio()),
+          realtimeServiceProvider.overrideWith((ref) => FakeRealtimeService()),
         ],
         child: const MaterialApp(
           home: InAppMessagesScreen(),

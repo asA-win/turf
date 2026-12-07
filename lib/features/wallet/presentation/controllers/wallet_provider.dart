@@ -35,8 +35,8 @@ class WalletState {
 
   const WalletState({
     this.balance = 0.0,
-    this.coins = 50,
-    this.gems = 10,
+    this.coins = 0,
+    this.gems = 0,
     this.transactions = const [],
   });
 
@@ -147,19 +147,6 @@ class WalletNotifier extends StateNotifier<WalletState> {
 
   void reset() {
     state = const WalletState();
-  }
-
-  void deduct(double amount, String reason) {
-    final newTx = WalletTransaction(
-      title: reason,
-      date: 'Just now',
-      amount: '-₹${amount.toInt()}',
-      isCredit: false,
-    );
-    state = state.copyWith(
-      balance: (state.balance - amount).clamp(0.0, double.infinity),
-      transactions: [newTx, ...state.transactions],
-    );
   }
 }
 

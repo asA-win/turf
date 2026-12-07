@@ -97,6 +97,9 @@ class BookingBase(BaseModel):
     turf_id: int
     slot_id: int
     booking_type: str = "full" # 'full' or 'join'
+    duration_minutes: Optional[int] = 60
+    player_count: Optional[int] = 1
+    extras: Optional[str] = None
 
 class BookingCreate(BookingBase):
     pass
@@ -107,6 +110,15 @@ class Booking(BookingBase):
     booking_date: datetime
     total_price: float
     status: str
+    pass_code: Optional[str] = None
+    checked_in_at: Optional[datetime] = None
+    turf_name: Optional[str] = None
+    turf_location: Optional[str] = None
+    turf_image_url: Optional[str] = None
+    slot_start_time: Optional[datetime] = None
+    slot_end_time: Optional[datetime] = None
+    turf: Optional[Turf] = None
+    slot: Optional[Slot] = None
     class Config:
         from_attributes = True
 
@@ -296,6 +308,39 @@ class RegisterOwnerRequest(BaseModel):
     pitch_info: Optional[str] = "Standard Match Pitch"
     description: Optional[str] = None
 
+
+class OwnerApplicationUpdateRequest(BaseModel):
+    business_name: str
+    owner_name: str
+    phone: str
+    city: Optional[str] = "Bangalore"
+    turf_id: Optional[int] = None
+    turf_name: Optional[str] = None
+    hourly_price: Optional[float] = 1200.0
+    sports: Optional[str] = "Football, Cricket"
+    amenities: Optional[str] = "Floodlights, Parking, Drinking Water"
+    surface_type: Optional[str] = "FIFA Grade Artificial Turf"
+    document_url: Optional[str] = None
+    image_url: Optional[str] = None
+    pitch_info: Optional[str] = "Standard Match Pitch"
+    description: Optional[str] = None
+
+
+class OwnerApplicationResponse(BaseModel):
+    user: "User"
+    turf_id: Optional[int] = None
+    turf_name: Optional[str] = None
+    hourly_price: float = 1200.0
+    sports: str = "Football, Cricket"
+    amenities: str = "Floodlights, Parking, Drinking Water"
+    surface_type: str = "FIFA Grade Artificial Turf"
+    document_url: Optional[str] = None
+    image_url: Optional[str] = None
+    pitch_info: str = "Standard Match Pitch"
+    description: Optional[str] = None
+    turf_status: Optional[str] = None
+    turf_rejection_reason: Optional[str] = None
+
 class VerifyOTPRequest(BaseModel):
     identifier: str
     code: str
@@ -364,7 +409,7 @@ class TournamentRegistrationStatusUpdate(BaseModel):
 class TournamentRegistrationOut(BaseModel):
     id: int
     tournament_id: int
-    user_id: int
+    user_id: Optional[int] = None
     team_name: str
     team_tag: Optional[str] = None
     captain_name: str

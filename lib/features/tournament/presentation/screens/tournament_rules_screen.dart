@@ -47,8 +47,30 @@ class _TournamentRulesScreenState extends ConsumerState<TournamentRulesScreen> {
     final captain = widget.data?['captainName'] as String? ?? 'Captain';
     final players = widget.data?['players'] as List? ?? [];
 
-    // Register team in TournamentRepository and backend
     final userProfile = ref.read(fetchUserProfileProvider).valueOrNull;
+
+    if (feeAmount > 0) {
+      if (!mounted) return;
+      setState(() => _isRegistering = false);
+      context.push('/payment', extra: {
+        'isTournamentBooking': true,
+        'tournament': t,
+        'totalPrice': feeAmount.toDouble(),
+        'teamName': teamName,
+        'captainName': captain,
+        'contactPhone': widget.data?['contactPhone'] ?? userProfile?.phone ?? '',
+        'contactEmail': widget.data?['contactEmail'] ?? userProfile?.email,
+        'emergencyContact': widget.data?['emergencyContact'],
+        'teamTag': widget.data?['teamTag'] ?? 'MYT',
+        'jerseyColor': widget.data?['jerseyColor'] ?? 'Neon Green',
+        'skillLevel': widget.data?['skillLevel'] ?? 'Intermediate / Club',
+        'playersCount': players.isEmpty ? 1 : players.length,
+        'specialRequests': widget.data?['options']?['specialNotes'],
+      });
+      return;
+    }
+
+    // Free tournament: register directly in TournamentRepository and backend
     final dio = ref.read(dioClientProvider);
 
     try {

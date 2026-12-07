@@ -15,6 +15,7 @@ from app.schemas.schemas import (
     AdminAuditLogResponse
 )
 from app.core.security import (
+    create_access_token,
     get_current_user,
     hash_password,
     verify_password,
@@ -174,12 +175,17 @@ async def approve_turf_registration(
     turf.rejection_reason = None
     db.add(turf)
 
-    # Elevate & approve owner
+    # Elevate & approve owner (unless account is suspended)
     owner = None
     if turf.owner_id:
         owner_res = await db.execute(select(User).filter(User.id == turf.owner_id))
         owner = owner_res.scalar_one_or_none()
         if owner:
+            if (owner.owner_status or "").strip().lower() == "suspended":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot approve venue while owner account is suspended. Restore owner access first.",
+                )
             owner.owner_status = "approved"
             owner.role = "owner"
             owner.rejection_reason = None
@@ -250,15 +256,27 @@ async def reject_turf_registration(
     turf.rejection_reason = reason
     db.add(turf)
 
-    # Update owner status
+    # Update owner status without clobbering multi-turf approved or suspended owners
     owner = None
     if turf.owner_id:
         owner_res = await db.execute(select(User).filter(User.id == turf.owner_id))
         owner = owner_res.scalar_one_or_none()
         if owner:
-            owner.owner_status = "rejected"
-            owner.rejection_reason = reason
-            db.add(owner)
+            current_owner_status = (owner.owner_status or "pending").strip().lower()
+            if current_owner_status != "suspended":
+                other_turfs_res = await db.execute(
+                    select(Turf.status).filter(Turf.owner_id == owner.id, Turf.id != turf.id)
+                )
+                other_statuses = {(row[0] or "pending").strip().lower() for row in other_turfs_res.all()}
+                if "approved" in other_statuses:
+                    owner.owner_status = "approved"
+                    owner.rejection_reason = None
+                elif "pending" in other_statuses:
+                    owner.owner_status = "pending"
+                else:
+                    owner.owner_status = "rejected"
+                    owner.rejection_reason = reason
+                db.add(owner)
 
     # Record Admin Audit Log
     audit = AdminAuditLog(
@@ -351,14 +369,19 @@ async def update_owner_status(
     if not owner:
         raise HTTPException(status_code=404, detail="Turf Owner not found")
 
+    if (owner.role or "").strip().lower() != "owner":
+        raise HTTPException(status_code=400, detail="Target account is not a turf owner.")
+
     target_status = action.status.strip().lower()
     if target_status not in ("approved", "active", "suspended", "rejected", "pending"):
         raise HTTPException(status_code=400, detail="Invalid status. Must be approved, suspended, rejected, or pending.")
 
     normalized_status = "approved" if target_status in ("approved", "active") else target_status
     owner.owner_status = normalized_status
-    if action.reason:
-        owner.rejection_reason = action.reason
+    if normalized_status == "approved":
+        owner.rejection_reason = None
+    elif action.reason and action.reason.strip():
+        owner.rejection_reason = action.reason.strip()
     db.add(owner)
 
     audit = AdminAuditLog(
@@ -408,13 +431,19 @@ async def change_admin_password(
     admin: User = Depends(get_current_admin)
 ):
     """Allow logged-in admin to securely change their master access password."""
-    if not admin.hashed_password or not verify_password(req.current_password, admin.hashed_password):
+    current_pw = (req.current_password or "").strip()
+    new_pw = (req.new_password or "").strip()
+
+    if not current_pw:
+        raise HTTPException(status_code=400, detail="Current master password is required.")
+    if not admin.hashed_password or not verify_password(current_pw, admin.hashed_password):
         raise HTTPException(status_code=400, detail="Current master password is incorrect.")
-
-    if len(req.new_password.strip()) < 8:
+    if len(new_pw) < 8:
         raise HTTPException(status_code=400, detail="New password must be at least 8 characters long.")
+    if new_pw == current_pw:
+        raise HTTPException(status_code=400, detail="New password must differ from current password.")
 
-    admin.hashed_password = hash_password(req.new_password.strip())
+    admin.hashed_password = hash_password(new_pw)
     admin.token_version = int(getattr(admin, "token_version", 1) or 1) + 1
     db.add(admin)
 
@@ -427,6 +456,22 @@ async def change_admin_password(
     )
     db.add(audit)
     await db.commit()
+    await db.refresh(admin)
     await ws_manager.disconnect_user(admin.id, code=1008, reason="Admin password changed")
 
-    return {"success": True, "message": "Master administrator password changed successfully."}
+    fresh_token = create_access_token({
+        "uid": admin.firebase_uid,
+        "user_id": admin.id,
+        "email": admin.email,
+        "name": admin.full_name,
+        "role": admin.role,
+        "owner_status": admin.owner_status or "approved",
+        "token_version": int(admin.token_version or 1),
+    })
+
+    return {
+        "success": True,
+        "message": "Master administrator password changed successfully.",
+        "access_token": fresh_token,
+        "token_type": "bearer",
+    }

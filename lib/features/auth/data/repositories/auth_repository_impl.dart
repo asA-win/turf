@@ -75,6 +75,11 @@ class AuthRepositoryImpl implements AuthRepository {
       if (googleUser == null) return left(AuthFailure('Google sign-in cancelled'));
 
       final GoogleSignInAuthentication googleAuth = await googleUser.authentication;
+      if (googleAuth.idToken == null && googleAuth.accessToken == null) {
+        return left(AuthFailure(
+          'Google Sign-In did not return authentication tokens. Check OAuth configuration in Firebase Console.',
+        ));
+      }
       final AuthCredential credential = GoogleAuthProvider.credential(
         accessToken: googleAuth.accessToken,
         idToken: googleAuth.idToken,

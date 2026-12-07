@@ -24,12 +24,14 @@ from app.db.models import User, OTPCode, Wallet, Turf
 from app.schemas.schemas import (
     SendOTPRequest, VerifyOTPRequest, LoginRequest,
     ForgotPasswordRequest, ResetPasswordRequest, ChangePasswordRequest,
-    AuthTokenResponse, User as UserSchema, RegisterOwnerRequest, RegisterUserRequest
+    AuthTokenResponse, User as UserSchema, RegisterOwnerRequest, RegisterUserRequest,
+    OwnerApplicationUpdateRequest, OwnerApplicationResponse,
 )
 from app.core.config import settings
 from app.core.security import (
     hash_password, verify_password, needs_rehash, create_access_token,
-    get_current_user, require_db_user, resolve_user_from_claims
+    get_current_user, require_db_user, resolve_user_from_claims,
+    normalize_phone_e164, phone_lookup_candidates,
 )
 from app.core.websocket_manager import ws_manager
 
@@ -103,14 +105,10 @@ def _normalize_otp_identifier(raw_identifier: str) -> tuple[str, bool]:
             raise HTTPException(status_code=400, detail="Please enter a valid email address")
         return clean_email, True
 
-    digits = re.sub(r"[^0-9]", "", identifier)
-    if len(digits) < 8 or len(digits) > 15:
+    try:
+        clean_phone = normalize_phone_e164(identifier)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Please enter a valid phone number (8 to 15 digits)")
-    clean_phone = (
-        f"+{digits}"
-        if identifier.startswith("+") or len(digits) > 10
-        else f"+91{digits}" if len(digits) == 10 else f"+{digits}"
-    )
     return clean_phone, False
 
 
@@ -137,11 +135,16 @@ async def _find_user_by_identifier(
     if is_email:
         res = await db.execute(select(User).filter(User.email == clean_identifier))
         return res.scalar_one_or_none()
+    try:
+        candidates = phone_lookup_candidates(clean_identifier)
+    except ValueError:
+        candidates = [c for c in {clean_identifier, raw_identifier.strip(), raw_identifier.strip().replace(" ", "")} if c]
+    if raw_identifier.strip() and raw_identifier.strip() not in candidates:
+        candidates.append(raw_identifier.strip())
     res = await db.execute(
         select(User).filter(
-            (User.phone == clean_identifier)
-            | (User.phone == raw_identifier)
-            | (func.replace(User.phone, " ", "") == clean_identifier)
+            User.phone.in_(candidates)
+            | func.replace(User.phone, " ", "").in_(candidates)
         )
     )
     return res.scalar_one_or_none()
@@ -528,8 +531,8 @@ async def verify_otp(request: VerifyOTPRequest, db: AsyncSession = Depends(get_d
             db.add(user)
             await db.flush()
 
-            # Initialize wallet
-            wallet = Wallet(user_id=user.id, balance=500.0, coins=120)
+            # Initialize wallet with zero balance (no hardcoded credits)
+            wallet = Wallet(user_id=user.id, balance=0, coins=0)
             db.add(wallet)
         else:
             user.is_verified = True
@@ -560,7 +563,12 @@ async def verify_otp(request: VerifyOTPRequest, db: AsyncSession = Depends(get_d
 async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_db)):
     """Customer registration with email, hashed password, and initial wallet setup."""
     clean_email = request.email.strip().lower()
-    clean_phone = request.phone.strip() if request.phone and request.phone.strip() else None
+    clean_phone: Optional[str] = None
+    if request.phone and request.phone.strip():
+        try:
+            clean_phone = normalize_phone_e164(request.phone)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     clean_name = request.full_name.strip() if request.full_name else "User"
     password = request.password.strip()
 
@@ -572,7 +580,13 @@ async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=409, detail="This email is already registered. Please log in.")
 
     if clean_phone:
-        existing_phone_res = await db.execute(select(User).filter(User.phone == clean_phone))
+        phone_candidates = phone_lookup_candidates(clean_phone)
+        existing_phone_res = await db.execute(
+            select(User).filter(
+                User.phone.in_(phone_candidates)
+                | func.replace(User.phone, " ", "").in_(phone_candidates)
+            )
+        )
         if existing_phone_res.scalar_one_or_none():
             raise HTTPException(status_code=409, detail="This phone number is already registered. Please log in.")
 
@@ -595,7 +609,7 @@ async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_
     db.add(new_user)
     await db.flush()
 
-    wallet = Wallet(user_id=new_user.id, balance=500.0, coins=100)
+    wallet = Wallet(user_id=new_user.id, balance=0, coins=0)
     db.add(wallet)
     await db.commit()
     await db.refresh(new_user)
@@ -615,13 +629,18 @@ async def register(request: RegisterUserRequest, db: AsyncSession = Depends(get_
 async def register_owner(request: RegisterOwnerRequest, db: AsyncSession = Depends(get_db)):
     """Atomic registration for Turf Owner with user account, hashed password, and initial venue."""
     clean_email = request.email.strip().lower()
-    clean_phone = request.phone.strip()
+    raw_phone = request.phone.strip()
     clean_name = request.owner_name.strip()
     clean_biz = request.business_name.strip()
     password = request.password.strip()
 
-    if not clean_email or not clean_phone or not password:
+    if not clean_email or not raw_phone or not password:
         raise HTTPException(status_code=400, detail="Business name, owner name, email, phone, and password are required")
+
+    try:
+        clean_phone = normalize_phone_e164(raw_phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     # Check if email already registered
     existing_email = await db.execute(select(User).filter(User.email == clean_email))
@@ -629,7 +648,13 @@ async def register_owner(request: RegisterOwnerRequest, db: AsyncSession = Depen
         raise HTTPException(status_code=409, detail="This email address is already registered. Please sign in.")
 
     # Check if phone already registered
-    existing_phone = await db.execute(select(User).filter(User.phone == clean_phone))
+    phone_candidates = phone_lookup_candidates(clean_phone)
+    existing_phone = await db.execute(
+        select(User).filter(
+            User.phone.in_(phone_candidates)
+            | func.replace(User.phone, " ", "").in_(phone_candidates)
+        )
+    )
     if existing_phone.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="This mobile number is already registered. Please sign in.")
 
@@ -650,8 +675,8 @@ async def register_owner(request: RegisterOwnerRequest, db: AsyncSession = Depen
     db.add(owner_user)
     await db.flush()
 
-    # Initialize wallet
-    wallet = Wallet(user_id=owner_user.id, balance=1000.0, coins=200)
+    # Initialize wallet with zero balance (no hardcoded credits)
+    wallet = Wallet(user_id=owner_user.id, balance=0, coins=0)
     db.add(wallet)
 
     # Create initial Turf venue
@@ -752,6 +777,201 @@ async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
         user=user
     )
 
+
+async def _get_owner_application_turf(
+    db: AsyncSession, owner_id: int, turf_id: Optional[int] = None
+) -> Optional[Turf]:
+    """Select the owner's specific, rejected, pending, or most recent turf for application updates."""
+    if turf_id is not None:
+        res = await db.execute(
+            select(Turf).filter(Turf.id == turf_id, Turf.owner_id == owner_id)
+        )
+        return res.scalar_one_or_none()
+
+    res = await db.execute(
+        select(Turf).filter(Turf.owner_id == owner_id).order_by(desc(Turf.id))
+    )
+    turfs = res.scalars().all()
+    if not turfs:
+        return None
+    for preferred_status in ("rejected", "pending"):
+        match = next(
+            (t for t in turfs if (t.status or "").strip().lower() == preferred_status),
+            None,
+        )
+        if match is not None:
+            return match
+    return turfs[0]
+
+
+@router.get("/owner-application", response_model=OwnerApplicationResponse)
+async def get_owner_application(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Fetch the authenticated owner's current application and venue details for review or resubmission."""
+    owner_user = await require_db_user(db, current_user)
+    if (owner_user.role or "").strip().lower() != "owner":
+        raise HTTPException(status_code=403, detail="Only partner owner accounts have an owner application.")
+
+    turf = await _get_owner_application_turf(db, owner_user.id)
+    return OwnerApplicationResponse(
+        user=owner_user,
+        turf_id=turf.id if turf else None,
+        turf_name=turf.name if turf else None,
+        hourly_price=float(turf.price_per_hour) if turf and turf.price_per_hour else 1200.0,
+        sports=turf.sport_types if turf and turf.sport_types else "Football, Cricket",
+        amenities=turf.amenities if turf and turf.amenities else "Floodlights, Parking, Drinking Water",
+        surface_type=turf.turf_type if turf and turf.turf_type else "FIFA Grade Artificial Turf",
+        document_url=turf.document_url if turf else None,
+        image_url=turf.image_url if turf else None,
+        pitch_info=turf.pitch_info if turf and turf.pitch_info else "Standard Match Pitch",
+        description=turf.description if turf else None,
+        turf_status=turf.status if turf else None,
+        turf_rejection_reason=turf.rejection_reason if turf else None,
+    )
+
+
+@router.put("/owner-application", response_model=AuthTokenResponse)
+async def resubmit_owner_application(
+    request: OwnerApplicationUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Update and resubmit a rejected or pending owner application without creating a duplicate account."""
+    owner_user = await require_db_user(db, current_user)
+    if (owner_user.role or "").strip().lower() != "owner":
+        raise HTTPException(status_code=403, detail="Only partner owner accounts can update an owner application.")
+
+    current_status = (owner_user.owner_status or "pending").strip().lower()
+    if current_status == "suspended":
+        raise HTTPException(
+            status_code=403,
+            detail="Suspended owner accounts cannot resubmit applications. Please contact platform support.",
+        )
+    if current_status == "approved":
+        raise HTTPException(
+            status_code=400,
+            detail="Your partner account is already approved. Manage venues from your dashboard.",
+        )
+
+    clean_biz = request.business_name.strip()
+    clean_name = request.owner_name.strip()
+    raw_phone = request.phone.strip()
+    if not clean_biz or not clean_name or not raw_phone:
+        raise HTTPException(
+            status_code=400,
+            detail="Business name, owner name, and phone number are required.",
+        )
+
+    try:
+        clean_phone = normalize_phone_e164(raw_phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    hourly_price = request.hourly_price if request.hourly_price is not None else 1200.0
+    if hourly_price <= 0:
+        raise HTTPException(status_code=400, detail="Hourly price must be greater than zero.")
+
+    phone_candidates = phone_lookup_candidates(clean_phone)
+    phone_conflict = await db.execute(
+        select(User).filter(
+            (User.phone.in_(phone_candidates) | func.replace(User.phone, " ", "").in_(phone_candidates)),
+            User.id != owner_user.id,
+        )
+    )
+    if phone_conflict.scalar_one_or_none():
+        raise HTTPException(
+            status_code=409,
+            detail="This mobile number is already registered to another account.",
+        )
+
+    clean_city = request.city.strip() if request.city and request.city.strip() else (owner_user.city or "Bangalore")
+    owner_user.business_name = clean_biz
+    owner_user.full_name = clean_name
+    owner_user.phone = clean_phone
+    owner_user.city = clean_city
+    owner_user.owner_status = "pending"
+    owner_user.rejection_reason = None
+    db.add(owner_user)
+
+    turf = await _get_owner_application_turf(db, owner_user.id, turf_id=request.turf_id)
+    venue_name = request.turf_name.strip() if request.turf_name and request.turf_name.strip() else f"{clean_biz} Arena"
+    if turf is None:
+        turf = Turf(
+            name=venue_name,
+            location=f"{clean_city}, India",
+            price_per_hour=hourly_price,
+            description=request.description.strip() if request.description and request.description.strip() else f"Official {clean_biz} sports arena.",
+            sport_types=request.sports or "Football, Cricket",
+            amenities=request.amenities or "Floodlights, Parking, Drinking Water",
+            turf_type=request.surface_type or "FIFA Grade Artificial Turf",
+            pitch_info=request.pitch_info or "Standard Match Pitch",
+            image_url=request.image_url,
+            document_url=request.document_url,
+            contact_phone=clean_phone,
+            status="pending",
+            rejection_reason=None,
+            owner_id=owner_user.id,
+        )
+    else:
+        turf.name = venue_name
+        turf.location = f"{clean_city}, India"
+        turf.price_per_hour = hourly_price
+        if request.description is not None and request.description.strip():
+            turf.description = request.description.strip()
+        if request.sports:
+            turf.sport_types = request.sports
+        if request.amenities:
+            turf.amenities = request.amenities
+        if request.surface_type:
+            turf.turf_type = request.surface_type
+        if request.pitch_info:
+            turf.pitch_info = request.pitch_info
+        if request.document_url is not None and request.document_url.strip():
+            turf.document_url = request.document_url.strip()
+        if request.image_url is not None and request.image_url.strip():
+            turf.image_url = request.image_url.strip()
+        turf.contact_phone = clean_phone
+        turf.status = "pending"
+        turf.rejection_reason = None
+    db.add(turf)
+
+    await db.commit()
+    await db.refresh(owner_user)
+    await db.refresh(turf)
+
+    token_payload = {
+        "uid": owner_user.firebase_uid,
+        "user_id": owner_user.id,
+        "email": owner_user.email,
+        "name": owner_user.full_name,
+        "role": owner_user.role,
+        "owner_status": owner_user.owner_status,
+        "token_version": int(getattr(owner_user, "token_version", 1) or 1),
+    }
+    access_token = create_access_token(token_payload)
+
+    await ws_manager.broadcast_booking_update(
+        {
+            "type": "turf_registration_submitted",
+            "turf_id": turf.id,
+            "owner_id": owner_user.id,
+            "name": turf.name,
+            "status": "pending",
+            "owner_name": owner_user.full_name,
+            "resubmitted": True,
+        },
+        owner_id=owner_user.id,
+        turf_id=turf.id,
+    )
+
+    return AuthTokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=owner_user,
+    )
+
 @router.post("/forgot-password")
 async def forgot_password(request: ForgotPasswordRequest, db: AsyncSession = Depends(get_db)):
     """Generate and dispatch a password recovery verification code via configured SMS provider."""
@@ -840,18 +1060,45 @@ async def change_password(
     """Change current authenticated user's password and invalidate prior JWTs."""
     user = await require_db_user(db, current_user)
 
-    if user.hashed_password and not verify_password(request.old_password, user.hashed_password):
-        raise HTTPException(status_code=400, detail="Incorrect current password")
+    old_pw = (request.old_password or "").strip()
+    new_pw = (request.new_password or "").strip()
 
-    user.hashed_password = hash_password(request.new_password)
+    if not old_pw:
+        raise HTTPException(status_code=400, detail="Current password is required")
+    if not user.hashed_password:
+        raise HTTPException(
+            status_code=400,
+            detail="No password is set on this account. Use Forgot Password to set one.",
+        )
+    if not verify_password(old_pw, user.hashed_password):
+        raise HTTPException(status_code=400, detail="Incorrect current password")
+    if len(new_pw) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters long")
+    if new_pw == old_pw:
+        raise HTTPException(status_code=400, detail="New password must differ from current password")
+
+    user.hashed_password = hash_password(new_pw)
     user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     db.add(user)
     await db.commit()
+    await db.refresh(user)
     await ws_manager.disconnect_user(user.id, code=1008, reason="Password changed")
+
+    fresh_token = create_access_token({
+        "uid": user.firebase_uid,
+        "user_id": user.id,
+        "email": user.email,
+        "name": user.full_name,
+        "role": user.role,
+        "owner_status": user.owner_status or "pending",
+        "token_version": int(user.token_version or 1),
+    })
 
     return {
         "success": True,
-        "message": "Password updated successfully"
+        "message": "Password updated successfully",
+        "access_token": fresh_token,
+        "token_type": "bearer",
     }
 
 

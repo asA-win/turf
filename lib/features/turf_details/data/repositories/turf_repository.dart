@@ -55,6 +55,10 @@ class TurfRepository {
     await _dio.post('/slots/$slotId/lock');
   }
 
+  Future<void> unlockSlot(int slotId) async {
+    await _dio.post('/slots/$slotId/unlock');
+  }
+
   Future<List<Turf>> getMyTurfs() async {
     final response = await _dio.get('/turfs/my-turfs');
     return (response.data as List).map((e) => Turf.fromJson(e)).toList();

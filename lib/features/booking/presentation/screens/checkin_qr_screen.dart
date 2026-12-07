@@ -1,16 +1,21 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:intl/intl.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
+import 'package:turf_app/features/booking/data/repositories/booking_repository.dart';
+import 'package:turf_app/features/booking/domain/models/booking.dart';
 
-class CheckInQrScreen extends StatefulWidget {
-  const CheckInQrScreen({super.key});
+class CheckInQrScreen extends ConsumerStatefulWidget {
+  final Booking? booking;
+  const CheckInQrScreen({super.key, this.booking});
 
   @override
-  State<CheckInQrScreen> createState() => _CheckInQrScreenState();
+  ConsumerState<CheckInQrScreen> createState() => _CheckInQrScreenState();
 }
 
-class _CheckInQrScreenState extends State<CheckInQrScreen> with SingleTickerProviderStateMixin {
+class _CheckInQrScreenState extends ConsumerState<CheckInQrScreen> with SingleTickerProviderStateMixin {
   late TabController _tabController;
 
   @override
@@ -19,8 +24,18 @@ class _CheckInQrScreenState extends State<CheckInQrScreen> with SingleTickerProv
     _tabController = TabController(length: 2, vsync: this);
   }
 
+  Booking? _resolveBooking() {
+    if (widget.booking != null) return widget.booking;
+    final list = ref.watch(fetchMyBookingsProvider).valueOrNull ?? [];
+    final confirmed = list.where((b) => b.status.toLowerCase() == 'confirmed').toList();
+    if (confirmed.isNotEmpty) return confirmed.first;
+    return list.isNotEmpty ? list.first : null;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final resolved = _resolveBooking();
+
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
       appBar: AppBar(
@@ -41,18 +56,30 @@ class _CheckInQrScreenState extends State<CheckInQrScreen> with SingleTickerProv
         ),
       ),
       body: SafeArea(
-        child: TabBarView(
-          controller: _tabController,
-          children: [
-            _buildQrView(),
-            _buildManualView(),
-          ],
-        ),
+        child: resolved == null
+            ? Center(
+                child: Text(
+                  'No active booking available for check-in.',
+                  style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 14),
+                ),
+              )
+            : TabBarView(
+                controller: _tabController,
+                children: [
+                  _buildQrView(resolved),
+                  _buildManualView(resolved),
+                ],
+              ),
       ),
     );
   }
 
-  Widget _buildQrView() {
+  Widget _buildQrView(Booking booking) {
+    final passCode = booking.passCode ?? 'BYS-${booking.id.toString().padLeft(6, '0')}';
+    final turfName = booking.turf?.name ?? booking.turfName ?? 'Turf #${booking.turfId}';
+    final start = (booking.slotStartTime ?? booking.slot?.startTime ?? booking.bookingDate).toLocal();
+    final dateTimeLabel = DateFormat('dd MMM yyyy, hh:mm a').format(start);
+
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
       child: Column(
@@ -68,15 +95,20 @@ class _CheckInQrScreenState extends State<CheckInQrScreen> with SingleTickerProv
             child: Column(
               children: [
                 const Icon(Icons.qr_code_2, size: 220, color: Colors.black),
-                Text('BYS', style: GoogleFonts.poppins(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 18)),
+                Text(passCode, style: GoogleFonts.poppins(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 16)),
               ],
             ),
           ),
           const SizedBox(height: 24),
-          Text('Booking ID: BYS2505187200', style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-          Text('Green Field Arena • 18 May 2025, 7:00 PM', style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 12)),
+          Text('Booking ID: #${booking.id}', style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
+          Text('$turfName • $dateTimeLabel', style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 12)),
           const SizedBox(height: 16),
-          Text('Check-in available 15 mins before your slot.', style: GoogleFonts.poppins(color: AppTheme.primaryGreen, fontSize: 12)),
+          Text(
+            booking.checkedInAt != null
+                ? 'Checked in at ${DateFormat('hh:mm a').format(booking.checkedInAt!.toLocal())}'
+                : 'Check-in available 15 mins before your slot.',
+            style: GoogleFonts.poppins(color: AppTheme.primaryGreen, fontSize: 12),
+          ),
           const SizedBox(height: 24),
           TextButton.icon(
             onPressed: () => context.push('/support-center'),
@@ -88,23 +120,24 @@ class _CheckInQrScreenState extends State<CheckInQrScreen> with SingleTickerProv
     );
   }
 
-  Widget _buildManualView() {
+  Widget _buildManualView(Booking booking) {
+    final passCode = booking.passCode ?? 'BYS-${booking.id.toString().padLeft(6, '0')}';
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(
         children: [
-          Text('Tell this 6-digit code to the venue staff', style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 14)),
+          Text('Tell this pass code to the venue staff', style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 14)),
           const SizedBox(height: 40),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 20),
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
             decoration: BoxDecoration(
               color: AppTheme.cardDark,
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: AppTheme.primaryGreen, width: 2),
             ),
-            child: Text(
-              '8 4 9 2 0 1',
-              style: GoogleFonts.poppins(fontSize: 36, fontWeight: FontWeight.bold, letterSpacing: 8, color: AppTheme.primaryGreen),
+            child: SelectableText(
+              passCode,
+              style: GoogleFonts.poppins(fontSize: 24, fontWeight: FontWeight.bold, letterSpacing: 2, color: AppTheme.primaryGreen),
             ),
           ),
         ],

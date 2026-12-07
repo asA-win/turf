@@ -216,3 +216,284 @@ async def test_owner_registration_approval_and_isolation(async_client: AsyncClie
     assert "APPROVE_TURF" in actions
     assert "REJECT_TURF" in actions
     assert "SUSPENDED_OWNER" in actions or "APPROVED_OWNER" in actions
+
+
+@pytest.mark.asyncio
+async def test_rejected_owner_resubmission_without_duplicate_account(async_client: AsyncClient, test_engine, monkeypatch):
+    """Rejected owners can inspect and resubmit their existing application without creating duplicates."""
+    from main import ensure_super_admin
+    test_admin_email = "admin.resubmit@turfplatform.com"
+    test_admin_password = f"Resub!_{secrets.token_hex(8)}"
+    monkeypatch.setenv("ADMIN_EMAIL", test_admin_email)
+    monkeypatch.setenv("ADMIN_PASSWORD", test_admin_password)
+
+    TestingSessionLocal = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    async with TestingSessionLocal() as session:
+        await ensure_super_admin(session)
+
+    admin_login = await async_client.post("/api/v1/auth/login", json={
+        "email": test_admin_email,
+        "password": test_admin_password,
+    })
+    admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+    # Register owner
+    reg_res = await async_client.post("/api/v1/auth/register-owner", json={
+        "business_name": "Star Turf LLP",
+        "owner_name": "Karan Mehta",
+        "email": "karan@starturf.com",
+        "phone": "+919800000111",
+        "password": "OwnerPass@123",
+        "turf_name": "Star Turf Pitch 1",
+        "city": "Pune",
+        "hourly_price": 1000.0,
+        "document_url": "https://example.com/docs/blurry.pdf",
+    })
+    assert reg_res.status_code == 200, reg_res.text
+    owner_id = reg_res.json()["user"]["id"]
+    owner_headers = {"Authorization": f"Bearer {reg_res.json()['access_token']}"}
+
+    # Admin rejects owner registration
+    regs = (await async_client.get("/api/v1/admin/turf-registrations", headers=admin_headers)).json()
+    star_turf = next(t for t in regs if t["owner_id"] == owner_id)
+    reject_res = await async_client.post(
+        f"/api/v1/admin/turf-registrations/{star_turf['id']}/reject",
+        headers=admin_headers,
+        json={"reason": "Blurry trade license PDF"},
+    )
+    assert reject_res.status_code == 200
+
+    # Rejected owner can still log in and fetch application
+    login_res = await async_client.post("/api/v1/auth/login", json={
+        "email": "karan@starturf.com",
+        "password": "OwnerPass@123",
+    })
+    assert login_res.status_code == 200
+    assert login_res.json()["user"]["owner_status"] == "rejected"
+    assert login_res.json()["user"]["rejection_reason"] == "Blurry trade license PDF"
+
+    app_res = await async_client.get("/api/v1/auth/owner-application", headers=owner_headers)
+    assert app_res.status_code == 200
+    assert app_res.json()["turf_id"] == star_turf["id"]
+    assert app_res.json()["turf_rejection_reason"] == "Blurry trade license PDF"
+
+    # Resubmit updated application
+    resubmit_res = await async_client.put(
+        "/api/v1/auth/owner-application",
+        headers=owner_headers,
+        json={
+            "business_name": "Star Turf LLP Updated",
+            "owner_name": "Karan Mehta",
+            "phone": "+919800000111",
+            "city": "Pune",
+            "turf_id": star_turf["id"],
+            "turf_name": "Star Turf Arena Pro",
+            "hourly_price": 1400.0,
+            "document_url": "https://example.com/docs/clear_license.pdf",
+        },
+    )
+    assert resubmit_res.status_code == 200, resubmit_res.text
+    resubmitted_user = resubmit_res.json()["user"]
+    assert resubmitted_user["id"] == owner_id
+    assert resubmitted_user["owner_status"] == "pending"
+    assert resubmitted_user["rejection_reason"] is None
+
+    # Verify zero duplicate users or turfs created
+    async with TestingSessionLocal() as session:
+        users = (await session.execute(select(User).filter(User.email == "karan@starturf.com"))).scalars().all()
+        turfs = (await session.execute(select(Turf).filter(Turf.owner_id == owner_id))).scalars().all()
+        assert len(users) == 1
+        assert len(turfs) == 1
+        assert turfs[0].status == "pending"
+        assert turfs[0].rejection_reason is None
+        assert turfs[0].name == "Star Turf Arena Pro"
+        assert turfs[0].document_url == "https://example.com/docs/clear_license.pdf"
+
+    # Still pending -> protected operational endpoints remain blocked
+    assert (await async_client.get("/api/v1/turfs/my-turfs", headers=owner_headers)).status_code == 403
+
+    # Admin approves resubmitted application
+    approve_res = await async_client.post(
+        f"/api/v1/admin/turf-registrations/{star_turf['id']}/approve",
+        headers=admin_headers,
+    )
+    assert approve_res.status_code == 200
+    assert (await async_client.get("/api/v1/turfs/my-turfs", headers=owner_headers)).status_code == 200
+
+    # Approved owner cannot resubmit via onboarding endpoint
+    approved_resubmit = await async_client.put(
+        "/api/v1/auth/owner-application",
+        headers=owner_headers,
+        json={
+            "business_name": "Star Turf LLP",
+            "owner_name": "Karan Mehta",
+            "phone": "+919800000111",
+        },
+    )
+    assert approved_resubmit.status_code == 400
+
+    # Suspended owner cannot resubmit
+    await async_client.post(
+        f"/api/v1/admin/owners/{owner_id}/status",
+        headers=admin_headers,
+        json={"status": "suspended", "reason": "Policy review"},
+    )
+    suspended_resubmit = await async_client.put(
+        "/api/v1/auth/owner-application",
+        headers=owner_headers,
+        json={
+            "business_name": "Star Turf LLP",
+            "owner_name": "Karan Mehta",
+            "phone": "+919800000111",
+        },
+    )
+    assert suspended_resubmit.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_multi_turf_rejection_preserves_approved_owner_and_suspension_hides_turfs(
+    async_client: AsyncClient, test_engine, monkeypatch
+):
+    """Rejecting a second turf keeps multi-turf owner approved; suspending owner blocks ops and hides public booking."""
+    from main import ensure_super_admin
+    from app.db.models import Slot
+
+    admin_email = "admin.multiturf@turfplatform.com"
+    admin_pw = f"Multi!_{secrets.token_hex(8)}"
+    monkeypatch.setenv("ADMIN_EMAIL", admin_email)
+    monkeypatch.setenv("ADMIN_PASSWORD", admin_pw)
+
+    TestingSessionLocal = sessionmaker(
+        test_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with TestingSessionLocal() as session:
+        await ensure_super_admin(session)
+
+    admin_login = await async_client.post(
+        "/api/v1/auth/login", json={"email": admin_email, "password": admin_pw}
+    )
+    admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+    # Register player for public/booking checks
+    player_reg = await async_client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "player.multi@test.com",
+            "password": "PlayerPass@123",
+            "full_name": "Multi Player",
+        },
+    )
+    player_headers = {"Authorization": f"Bearer {player_reg.json()['access_token']}"}
+
+    # Owner registers Turf 1 -> Admin approves
+    reg_res = await async_client.post(
+        "/api/v1/auth/register-owner",
+        json={
+            "business_name": "Multi Arena Group",
+            "owner_name": "Arjun Nair",
+            "email": "arjun@multiarena.com",
+            "phone": "+919811112222",
+            "password": "OwnerPass@123",
+            "turf_name": "Multi Pitch One",
+            "city": "Mumbai",
+            "hourly_price": 1500.0,
+        },
+    )
+    assert reg_res.status_code == 200
+    owner_id = reg_res.json()["user"]["id"]
+    owner_headers = {"Authorization": f"Bearer {reg_res.json()['access_token']}"}
+
+    regs = (await async_client.get("/api/v1/admin/turf-registrations", headers=admin_headers)).json()
+    turf1_id = next(t["id"] for t in regs if t["owner_id"] == owner_id)
+    assert (
+        await async_client.post(
+            f"/api/v1/admin/turf-registrations/{turf1_id}/approve", headers=admin_headers
+        )
+    ).status_code == 200
+
+    # Owner submits Turf 2 -> Admin rejects Turf 2
+    turf2_res = await async_client.post(
+        "/api/v1/turfs/",
+        headers=owner_headers,
+        json={
+            "name": "Multi Pitch Two",
+            "location": "Mumbai, India",
+            "price_per_hour": 1800.0,
+        },
+    )
+    assert turf2_res.status_code == 200
+    turf2_id = turf2_res.json()["id"]
+    assert turf2_res.json()["status"] == "pending"
+
+    reject_t2 = await async_client.post(
+        f"/api/v1/admin/turf-registrations/{turf2_id}/reject",
+        headers=admin_headers,
+        json={"reason": "Missing parking permit for Pitch Two"},
+    )
+    assert reject_t2.status_code == 200
+
+    # Owner remains approved and operational for Pitch One
+    me_after_t2_reject = await async_client.get("/api/v1/users/me", headers=owner_headers)
+    assert me_after_t2_reject.status_code == 200
+    assert me_after_t2_reject.json()["owner_status"] == "approved"
+    my_turfs = await async_client.get("/api/v1/turfs/my-turfs", headers=owner_headers)
+    assert my_turfs.status_code == 200
+    statuses_by_id = {t["id"]: t["status"] for t in my_turfs.json()}
+    assert statuses_by_id[turf1_id] == "approved"
+    assert statuses_by_id[turf2_id] == "rejected"
+
+    # Fetch slots for Turf 1 so a slot exists for booking/lock checks
+    slots_res = await async_client.get(f"/api/v1/slots/?turf_id={turf1_id}", headers=player_headers)
+    assert slots_res.status_code == 200
+    slot_id = slots_res.json()[0]["id"]
+
+    # Admin suspends owner -> owner ops blocked AND Turf 1 hidden from public/bookings/slots
+    suspend_res = await async_client.post(
+        f"/api/v1/admin/owners/{owner_id}/status",
+        headers=admin_headers,
+        json={"status": "suspended", "reason": "Audit hold"},
+    )
+    assert suspend_res.status_code == 200
+    assert (await async_client.get("/api/v1/turfs/my-turfs", headers=owner_headers)).status_code == 403
+
+    public_list = (await async_client.get("/api/v1/turfs/", headers=player_headers)).json()
+    assert all(t["id"] != turf1_id for t in public_list)
+    assert (await async_client.get(f"/api/v1/turfs/{turf1_id}", headers=player_headers)).status_code == 404
+    assert (await async_client.get(f"/api/v1/slots/?turf_id={turf1_id}", headers=player_headers)).status_code == 404
+    assert (await async_client.post(f"/api/v1/slots/{slot_id}/lock", headers=player_headers)).status_code == 400
+    assert (
+        await async_client.post(
+            "/api/v1/bookings/",
+            headers=player_headers,
+            json={"turf_id": turf1_id, "slot_id": slot_id},
+        )
+    ).status_code == 400
+
+    # Admin cannot approve Turf 2 while owner is suspended
+    assert (
+        await async_client.post(
+            f"/api/v1/admin/turf-registrations/{turf2_id}/approve", headers=admin_headers
+        )
+    ).status_code == 409
+
+    # Restore owner -> Turf 1 becomes publicly bookable again, Turf 2 remains rejected, rejection_reason cleared
+    restore_res = await async_client.post(
+        f"/api/v1/admin/owners/{owner_id}/status",
+        headers=admin_headers,
+        json={"status": "approved"},
+    )
+    assert restore_res.status_code == 200
+    restored_me = (await async_client.get("/api/v1/users/me", headers=owner_headers)).json()
+    assert restored_me["owner_status"] == "approved"
+    assert restored_me["rejection_reason"] is None
+
+    public_list_after = (await async_client.get("/api/v1/turfs/", headers=player_headers)).json()
+    assert any(t["id"] == turf1_id for t in public_list_after)
+    assert all(t["id"] != turf2_id for t in public_list_after)
+    assert (await async_client.get(f"/api/v1/turfs/{turf1_id}", headers=player_headers)).status_code == 200
+
+    # Admin stats work across all turfs
+    admin_stats = await async_client.get("/api/v1/turfs/stats", headers=admin_headers)
+    assert admin_stats.status_code == 200
+    assert admin_stats.json()["active_turfs"] >= 1
+

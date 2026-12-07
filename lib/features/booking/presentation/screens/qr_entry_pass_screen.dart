@@ -1,13 +1,58 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:intl/intl.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
+import 'package:turf_app/features/booking/data/repositories/booking_repository.dart';
+import 'package:turf_app/features/booking/domain/models/booking.dart';
 
-class QrEntryPassScreen extends StatelessWidget {
-  const QrEntryPassScreen({super.key});
+class QrEntryPassScreen extends ConsumerWidget {
+  final Booking? booking;
+  const QrEntryPassScreen({super.key, this.booking});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    Booking? resolved = booking;
+    if (resolved == null) {
+      final list = ref.watch(fetchMyBookingsProvider).valueOrNull ?? [];
+      final active = list.where((b) => b.status.toLowerCase() == 'confirmed').toList();
+      if (active.isNotEmpty) {
+        resolved = active.first;
+      } else if (list.isNotEmpty) {
+        resolved = list.first;
+      }
+    }
+
+    if (resolved == null) {
+      return Scaffold(
+        backgroundColor: AppTheme.backgroundBlack,
+        appBar: AppBar(
+          title: const Text('Your Entry Pass'),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: () => context.pop(),
+          ),
+        ),
+        body: Center(
+          child: Text(
+            'No active booking pass found.',
+            style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 14),
+          ),
+        ),
+      );
+    }
+
+    final passCode = resolved.passCode ?? 'BYS-${resolved.id.toString().padLeft(6, '0')}';
+    final slotStart = (resolved.slotStartTime ?? resolved.slot?.startTime ?? resolved.bookingDate).toLocal();
+    final slotEnd = (resolved.slotEndTime ?? resolved.slot?.endTime)?.toLocal();
+    final dateStr = DateFormat('dd MMM yyyy').format(slotStart);
+    final timeStr = slotEnd != null
+        ? '${DateFormat('hh:mm a').format(slotStart)} - ${DateFormat('hh:mm a').format(slotEnd)}'
+        : DateFormat('hh:mm a').format(slotStart);
+    final turfName = resolved.turf?.name ?? resolved.turfName ?? 'Turf #${resolved.turfId}';
+
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
       appBar: AppBar(
@@ -23,7 +68,7 @@ class QrEntryPassScreen extends StatelessWidget {
           child: Column(
             children: [
               Text(
-                'Show this QR at the venue',
+                'Show this pass at $turfName',
                 style: GoogleFonts.poppins(color: AppTheme.textGrey, fontSize: 13),
               ),
               const SizedBox(height: 20),
@@ -37,7 +82,10 @@ class QrEntryPassScreen extends StatelessWidget {
                   children: [
                     const Icon(Icons.qr_code_2, size: 200, color: Colors.black),
                     const SizedBox(height: 12),
-                    Text('BYS', style: GoogleFonts.poppins(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 20)),
+                    SelectableText(
+                      passCode,
+                      style: GoogleFonts.poppins(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 18, letterSpacing: 1.2),
+                    ),
                   ],
                 ),
               ),
@@ -51,9 +99,12 @@ class QrEntryPassScreen extends StatelessWidget {
                 ),
                 child: Column(
                   children: [
-                    _info('Booking ID', 'BYS2505181234'),
-                    _info('Date', '18 May 2025'),
-                    _info('Time', '7:00 PM - 8:30 PM'),
+                    _info('Booking ID', '#${resolved.id}'),
+                    _info('Pass Code', passCode),
+                    _info('Venue', turfName),
+                    _info('Date', dateStr),
+                    _info('Time', timeStr),
+                    _info('Status', resolved.checkedInAt != null ? 'CHECKED IN' : resolved.status.toUpperCase()),
                   ],
                 ),
               ),
@@ -64,9 +115,14 @@ class QrEntryPassScreen extends StatelessWidget {
               ),
               const SizedBox(height: 24),
               ElevatedButton.icon(
-                onPressed: () {},
-                icon: const Icon(Icons.download, color: Colors.black),
-                label: const Text('Download Pass'),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: passCode));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Pass code $passCode copied to clipboard')),
+                  );
+                },
+                icon: const Icon(Icons.copy, color: Colors.black),
+                label: const Text('Copy Pass Code'),
               ),
             ],
           ),

@@ -5,7 +5,7 @@ services:
     plan: free
     rootDir: backend
     buildCommand: "pip install -r requirements.txt"
-    startCommand: "uvicorn main:app --host 0.0.0.0 --port $PORT"
+    startCommand: "alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port $PORT"
     envVars:
       - key: ENVIRONMENT
         value: production
@@ -33,6 +33,22 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+      - key: PAYMENT_GATEWAY_PROVIDER
+        value: razorpay
+      - key: ALLOW_TEST_PAYMENT_SIMULATION
+        value: "false"
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: DEFAULT_CURRENCY
+        value: INR
+      - key: DEFAULT_PLATFORM_COMMISSION_RATE
+        value: "10.0"
+      - key: DEFAULT_TAX_RATE
+        value: "0.0"
 
 databases:
   - name: turf-db

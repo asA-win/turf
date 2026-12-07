@@ -135,6 +135,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         return;
       }
 
+      if (!email.contains('@') || !email.contains('.')) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Please enter a valid email address'),
+            backgroundColor: AppTheme.errorRed,
+          ),
+        );
+        return;
+      }
+
       if (password.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Please enter password')),
@@ -157,24 +167,30 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         }
       } else {
         final state = ref.read(authControllerProvider);
-        final errorText = state.hasError ? (state.error is String ? state.error as String : state.error.toString()) : 'Invalid email or password';
+        final errorText = state.hasError
+            ? (state.error is String ? state.error as String : state.error.toString())
+            : 'Invalid email or password';
+        final isInvalidCredentials =
+            errorText.toLowerCase().contains('invalid email or password');
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              errorText.toLowerCase().contains('invalid email or password')
+              isInvalidCredentials
                   ? 'No account found with this email or password incorrect. New user?'
                   : errorText,
             ),
             backgroundColor: AppTheme.errorRed,
             duration: const Duration(seconds: 4),
-            action: SnackBarAction(
-              label: 'Sign Up',
-              textColor: Colors.white,
-              onPressed: () => context.push('/signup', extra: {
-                'email': email,
-                'password': password,
-              }),
-            ),
+            action: isInvalidCredentials
+                ? SnackBarAction(
+                    label: 'Sign Up',
+                    textColor: Colors.white,
+                    onPressed: () => context.push('/signup', extra: {
+                      'email': email,
+                      'password': password,
+                    }),
+                  )
+                : null,
           ),
         );
       }
@@ -512,6 +528,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 TextField(
                   controller: _phoneController,
                   keyboardType: TextInputType.phone,
+                  textInputAction: TextInputAction.done,
+                  enableInteractiveSelection: true,
+                  onSubmitted: (_) => isLoading ? null : _onContinue(),
                   style: GoogleFonts.poppins(color: AppTheme.textWhite, fontWeight: FontWeight.w600),
                   decoration: InputDecoration(
                     hintText: '98765 43210',
@@ -546,6 +565,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 TextField(
                   controller: _emailController,
                   keyboardType: TextInputType.emailAddress,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableInteractiveSelection: true,
+                  autofillHints: const [AutofillHints.email],
+                  textInputAction: TextInputAction.next,
                   style: GoogleFonts.poppins(color: AppTheme.textWhite),
                   decoration: InputDecoration(
                     hintText: 'user@example.com',
@@ -573,6 +597,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 TextField(
                   controller: _passwordController,
                   obscureText: _obscurePassword,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableInteractiveSelection: true,
+                  autofillHints: const [AutofillHints.password],
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => isLoading ? null : _onContinue(),
                   style: GoogleFonts.poppins(color: AppTheme.textWhite),
                   decoration: InputDecoration(
                     hintText: 'Enter password',

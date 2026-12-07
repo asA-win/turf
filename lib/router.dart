@@ -257,7 +257,7 @@ class RouterNotifier extends ChangeNotifier {
     }
 
     if (profile == null) {
-      if (profileAsync.isLoading) {
+      if (profileAsync.isLoading || profileAsync.hasError) {
         return null;
       }
       return '/login';
@@ -371,8 +371,8 @@ GoRouter router(Ref ref) {
       GoRoute(path: '/checkout', builder: (context, state) => CheckoutScreen(data: state.extra as Map<String, dynamic>?)),
       GoRoute(path: '/payment', builder: (context, state) => PaymentOptionsScreen(data: state.extra as Map<String, dynamic>?)),
       GoRoute(path: '/booking-success', builder: (context, state) => BookingSuccessScreen(data: state.extra as Map<String, dynamic>?)),
-      GoRoute(path: '/booking-confirmation', builder: (context, state) => const BookingConfirmationScreen()),
-      GoRoute(path: '/qr-entry-pass', builder: (context, state) => const QrEntryPassScreen()),
+      GoRoute(path: '/booking-confirmation', builder: (context, state) => BookingConfirmationScreen(booking: state.extra as Booking?)),
+      GoRoute(path: '/qr-entry-pass', builder: (context, state) => QrEntryPassScreen(booking: state.extra as Booking?)),
       GoRoute(
         path: '/booking-details/:id',
         builder: (context, state) => BookingDetailsScreen(
@@ -384,7 +384,7 @@ GoRouter router(Ref ref) {
       GoRoute(path: '/cancel-booking/:id', builder: (context, state) => CancelBookingScreen(bookingId: state.pathParameters['id']!)),
       GoRoute(path: '/rebook/:id', builder: (context, state) => RebookScreen(bookingId: state.pathParameters['id']!)),
       GoRoute(path: '/add-to-calendar', builder: (context, state) => const AddToCalendarScreen()),
-      GoRoute(path: '/checkin-qr', builder: (context, state) => const CheckInQrScreen()),
+      GoRoute(path: '/checkin-qr', builder: (context, state) => CheckInQrScreen(booking: state.extra as Booking?)),
       GoRoute(path: '/review-rating', builder: (context, state) => ReviewRatingScreen(data: state.extra as Map<String, dynamic>?)),
       GoRoute(path: '/share-booking', builder: (context, state) => const ShareBookingScreen()),
 

@@ -21,8 +21,8 @@ firebase_auth.FirebaseAuth? _resolveFirebaseAuth(Ref ref) {
 Dio dioClient(Ref ref) {
   final options = BaseOptions(
     baseUrl: ApiConstants.baseUrl,
-    connectTimeout: const Duration(seconds: 15),
-    receiveTimeout: const Duration(seconds: 15),
+    connectTimeout: const Duration(milliseconds: ApiConstants.connectTimeout),
+    receiveTimeout: const Duration(milliseconds: ApiConstants.receiveTimeout),
     contentType: 'application/json',
   );
 
@@ -31,8 +31,13 @@ Dio dioClient(Ref ref) {
   dio.interceptors.add(
     InterceptorsWrapper(
       onRequest: (options, handler) async {
-        final isAuthOrPublic = options.path.contains('/auth/') ||
-            options.path.contains('check-availability');
+        final path = options.path;
+        final requiresAuthEvenUnderAuthPrefix =
+            path.contains('/auth/change-password') ||
+                path.contains('/auth/logout') ||
+                path.contains('/auth/owner-application');
+        final isAuthOrPublic = !requiresAuthEvenUnderAuthPrefix &&
+            (path.contains('/auth/') || path.contains('check-availability'));
 
         final hasAuthHeader = options.headers['Authorization'] != null &&
             options.headers['Authorization'].toString().isNotEmpty;

@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, String, Boolean, Text, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Boolean, Text, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.db.session import Base
@@ -27,7 +27,8 @@ class Turf(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, index=True)
     location = Column(String)
-    price_per_hour = Column(Float)
+    price_per_hour = Column(Numeric(12, 2))
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
     image_url = Column(String, nullable=True)
     description = Column(String, nullable=True)
     sport_types = Column(String, default="Football,Cricket") # Comma-separated list
@@ -55,6 +56,7 @@ class Slot(Base):
     start_time = Column(DateTime)
     end_time = Column(DateTime)
     is_booked = Column(Boolean, default=False)
+    is_blocked = Column(Boolean, default=False, nullable=False, server_default=text("false"))
     capacity = Column(Integer, default=1) # 1 for private, >1 for joinable slots
     current_bookings = Column(Integer, default=0)
     locked_until = Column(DateTime, nullable=True)
@@ -71,11 +73,33 @@ class Booking(Base):
     turf_id = Column(Integer, ForeignKey("turfs.id"))
     slot_id = Column(Integer, ForeignKey("slots.id"))
     booking_date = Column(DateTime, default=datetime.utcnow)
-    total_price = Column(Float)
+    total_price = Column(Numeric(12, 2))
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    base_amount = Column(Numeric(12, 2), nullable=True)
+    discount_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    tax_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    gateway_fee_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    commission_rate = Column(Numeric(5, 2), nullable=True)
+    commission_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    owner_share_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    offer_id = Column(Integer, ForeignKey("offers.id"), nullable=True)
+    coupon_code = Column(String(64), nullable=True)
+    payment_status = Column(String(32), default="pending", nullable=False, server_default=text("'pending'"))
+    payment_method = Column(String(32), nullable=True)
+    refund_status = Column(String(32), default="none", nullable=False, server_default=text("'none'"))
+    cancellation_reason = Column(String(255), nullable=True)
+    cancelled_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
     status = Column(String, default="confirmed")
     booking_type = Column(String, default="full") # 'full' (private) or 'join'
+    duration_minutes = Column(Integer, default=60)
+    player_count = Column(Integer, default=1)
+    extras = Column(Text, nullable=True)
+    pass_code = Column(String, nullable=True, index=True)
+    checked_in_at = Column(DateTime, nullable=True)
+    checked_in_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     
-    user = relationship("User")
+    user = relationship("User", foreign_keys=[user_id])
     turf = relationship("Turf")
     slot = relationship("Slot", back_populates="bookings")
 
@@ -107,11 +131,19 @@ class Offer(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     turf_id = Column(Integer, ForeignKey("turfs.id"), nullable=True) # Null if global offer
+    code = Column(String(64), unique=True, index=True, nullable=True)
     title = Column(String)
     description = Column(String)
-    discount_value = Column(Float)
+    discount_value = Column(Numeric(12, 2))
     discount_type = Column(String, default="flat") # 'flat' or 'percentage'
-    min_booking_amount = Column(Float, default=0.0)
+    min_booking_amount = Column(Numeric(12, 2), default=0.0)
+    max_discount_amount = Column(Numeric(12, 2), nullable=True)
+    valid_from = Column(DateTime, nullable=True)
+    valid_until = Column(DateTime, nullable=True)
+    usage_limit = Column(Integer, nullable=True)
+    used_count = Column(Integer, default=0, nullable=False, server_default=text("0"))
+    per_user_limit = Column(Integer, default=1, nullable=False, server_default=text("1"))
+    is_active = Column(Boolean, default=True, nullable=False, server_default=text("true"))
     
     turf = relationship("Turf")
 
@@ -189,8 +221,9 @@ class Tournament(Base):
     area = Column(String, default="Koramangala")
     city = Column(String, default="Bangalore")
     banner_image = Column(String, nullable=True)
-    prize_pool = Column(Float, default=100000.0)
-    entry_fee = Column(Float, default=0.0)
+    prize_pool = Column(Numeric(12, 2), default=100000.0)
+    entry_fee = Column(Numeric(12, 2), default=0.0)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
     total_teams = Column(Integer, default=16)
     registered_teams_count = Column(Integer, default=0)
     start_date = Column(DateTime, default=datetime.utcnow)
@@ -227,6 +260,8 @@ class TournamentRegistration(Base):
     players_count = Column(Integer, default=1)
     special_requests = Column(String, nullable=True)
     status = Column(String, default="Approved") # 'Pending', 'Approved', 'Rejected', 'Cancelled'
+    payment_status = Column(String(32), default="not_required", nullable=False, server_default=text("'not_required'"))
+    paid_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
     created_at = Column(DateTime, default=datetime.utcnow)
 
     tournament = relationship("Tournament", back_populates="registrations")
@@ -389,22 +424,36 @@ class OTPCode(Base):
 
 class Wallet(Base):
     __tablename__ = "wallets"
+    __table_args__ = (
+        CheckConstraint("balance >= 0", name="ck_wallet_non_negative_balance"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), unique=True)
-    balance = Column(Float, default=500.0)
-    coins = Column(Integer, default=120)
+    balance = Column(Numeric(12, 2), default=0.0, nullable=False, server_default=text("0"))
+    coins = Column(Integer, default=0, nullable=False, server_default=text("0"))
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     user = relationship("User")
 
 class WalletTransaction(Base):
     __tablename__ = "wallet_transactions"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_wallet_tx_positive_amount"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id"))
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
     title = Column(String)
-    amount = Column(Float)
+    amount = Column(Numeric(12, 2), nullable=False)
+    balance_after = Column(Numeric(12, 2), nullable=True)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
     transaction_type = Column(String, default="credit") # 'credit' or 'debit'
+    status = Column(String(32), default="completed", nullable=False, server_default=text("'completed'"))
+    reference_type = Column(String(32), nullable=True)
+    reference_id = Column(String(128), nullable=True)
+    idempotency_key = Column(String(128), unique=True, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     
     user = relationship("User")
@@ -447,6 +496,268 @@ class DirectMessage(Base):
 
     sender = relationship("User", foreign_keys=[sender_id])
     recipient = relationship("User", foreign_keys=[recipient_id])
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+    __table_args__ = (
+        CheckConstraint("amount >= 0", name="ck_payment_non_negative_amount"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), index=True, nullable=True)
+    tournament_registration_id = Column(Integer, ForeignKey("tournament_registrations.id"), index=True, nullable=True)
+    purpose = Column(String(32), nullable=False) # 'booking', 'tournament', 'wallet_topup'
+    provider = Column(String(32), nullable=False) # 'razorpay', 'wallet', 'mock_test'
+    provider_order_id = Column(String(128), unique=True, index=True, nullable=True)
+    provider_payment_id = Column(String(128), unique=True, index=True, nullable=True)
+    provider_signature = Column(String(256), nullable=True)
+    idempotency_key = Column(String(128), unique=True, index=True, nullable=False)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    amount = Column(Numeric(12, 2), nullable=False)
+    wallet_amount_used = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    gateway_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    gateway_fee = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    gateway_tax = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    status = Column(String(32), default="created", nullable=False, index=True) # 'created', 'pending', 'authorized', 'captured', 'failed', 'refunded', 'partially_refunded'
+    failure_reason = Column(String(255), nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    paid_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user = relationship("User")
+    booking = relationship("Booking", foreign_keys=[booking_id])
+    attempts = relationship("PaymentAttempt", back_populates="payment", cascade="all, delete-orphan")
+
+
+class PaymentAttempt(Base):
+    __tablename__ = "payment_attempts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    payment_id = Column(Integer, ForeignKey("payments.id"), index=True, nullable=False)
+    provider_order_id = Column(String(128), nullable=True)
+    provider_payment_id = Column(String(128), nullable=True)
+    attempt_number = Column(Integer, default=1, nullable=False)
+    status = Column(String(32), nullable=False)
+    error_code = Column(String(64), nullable=True)
+    error_description = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    payment = relationship("Payment", back_populates="attempts")
+
+
+class CommissionConfig(Base):
+    __tablename__ = "commission_configs"
+    __table_args__ = (
+        CheckConstraint("commission_rate >= 0 AND commission_rate <= 100", name="ck_commission_rate_range"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    scope = Column(String(16), default="platform", nullable=False, index=True) # 'platform' or 'owner'
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    commission_rate = Column(Numeric(5, 2), nullable=False)
+    gateway_fee_bearer = Column(String(16), default="platform", nullable=False, server_default=text("'platform'")) # 'platform', 'customer', 'split'
+    tax_rate = Column(Numeric(5, 2), default=0, nullable=False, server_default=text("0"))
+    effective_from = Column(DateTime, nullable=False, default=datetime.utcnow)
+    effective_until = Column(DateTime, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False, server_default=text("true"))
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    notes = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    owner = relationship("User", foreign_keys=[owner_id])
+    creator = relationship("User", foreign_keys=[created_by])
+
+
+class CommissionAgreement(Base):
+    __tablename__ = "commission_agreements"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    commission_config_id = Column(Integer, ForeignKey("commission_configs.id"), nullable=True)
+    commission_rate = Column(Numeric(5, 2), nullable=False)
+    version = Column(String(32), default="v1.0", nullable=False)
+    terms_text = Column(Text, nullable=False)
+    accepted = Column(Boolean, default=False, nullable=False, server_default=text("false"))
+    accepted_at = Column(DateTime, nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    owner = relationship("User", foreign_keys=[owner_id])
+    config = relationship("CommissionConfig")
+
+
+class OwnerPayoutAccount(Base):
+    __tablename__ = "owner_payout_accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), unique=True, index=True, nullable=False)
+    provider = Column(String(32), default="razorpay_route", nullable=False)
+    provider_account_id = Column(String(128), unique=True, nullable=True, index=True)
+    account_holder_name = Column(String(128), nullable=False)
+    bank_name = Column(String(128), nullable=True)
+    account_last4 = Column(String(4), nullable=True)
+    ifsc_code = Column(String(16), nullable=True)
+    upi_id = Column(String(128), nullable=True)
+    business_type = Column(String(64), default="individual", nullable=True)
+    verification_status = Column(String(32), default="not_configured", nullable=False, index=True) # 'not_configured', 'verification_pending', 'verified', 'restricted', 'rejected'
+    payouts_enabled = Column(Boolean, default=False, nullable=False, server_default=text("false"))
+    rejection_reason = Column(String(255), nullable=True)
+    provider_status_payload = Column(Text, nullable=True)
+    verified_at = Column(DateTime, nullable=True)
+    verified_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    owner = relationship("User", foreign_keys=[owner_id])
+    verifier = relationship("User", foreign_keys=[verified_by])
+
+
+class Payout(Base):
+    __tablename__ = "payouts"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_payout_positive_amount"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    payout_account_id = Column(Integer, ForeignKey("owner_payout_accounts.id"), nullable=False)
+    provider = Column(String(32), default="razorpay_route", nullable=False)
+    provider_transfer_id = Column(String(128), unique=True, nullable=True, index=True)
+    idempotency_key = Column(String(128), unique=True, nullable=False, index=True)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    amount = Column(Numeric(12, 2), nullable=False)
+    status = Column(String(32), default="pending", nullable=False, index=True) # 'pending', 'processing', 'completed', 'failed', 'reversed'
+    failure_reason = Column(String(255), nullable=True)
+    initiated_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    settled_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    owner = relationship("User", foreign_keys=[owner_id])
+    payout_account = relationship("OwnerPayoutAccount")
+
+
+class BookingAllocation(Base):
+    __tablename__ = "booking_allocations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), unique=True, index=True, nullable=False)
+    payment_id = Column(Integer, ForeignKey("payments.id"), index=True, nullable=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    turf_id = Column(Integer, ForeignKey("turfs.id"), index=True, nullable=False)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    gross_amount = Column(Numeric(12, 2), nullable=False)
+    discount_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    tax_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    gateway_fee_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    commission_rate = Column(Numeric(5, 2), nullable=False)
+    commission_amount = Column(Numeric(12, 2), nullable=False)
+    owner_gross_share = Column(Numeric(12, 2), nullable=False)
+    owner_fee_deduction = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    owner_refund_deduction = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    owner_net_earnings = Column(Numeric(12, 2), nullable=False)
+    settlement_status = Column(String(32), default="pending", nullable=False, index=True) # 'pending', 'available', 'processing', 'settled', 'reversed', 'on_hold'
+    payout_id = Column(Integer, ForeignKey("payouts.id"), nullable=True, index=True)
+    settled_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    booking = relationship("Booking")
+    payment = relationship("Payment")
+    owner = relationship("User")
+    turf = relationship("Turf")
+    payout = relationship("Payout")
+
+
+class Refund(Base):
+    __tablename__ = "refunds"
+    __table_args__ = (
+        CheckConstraint("refund_amount >= 0", name="ck_refund_non_negative_amount"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    payment_id = Column(Integer, ForeignKey("payments.id"), index=True, nullable=False)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), index=True, nullable=True)
+    tournament_registration_id = Column(Integer, ForeignKey("tournament_registrations.id"), index=True, nullable=True)
+    requested_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    approved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    provider = Column(String(32), nullable=False) # 'razorpay', 'wallet', 'mock_test'
+    provider_refund_id = Column(String(128), unique=True, nullable=True, index=True)
+    idempotency_key = Column(String(128), unique=True, nullable=False, index=True)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    original_amount = Column(Numeric(12, 2), nullable=False)
+    refund_amount = Column(Numeric(12, 2), nullable=False)
+    penalty_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    refund_type = Column(String(16), nullable=False) # 'full', 'partial'
+    refund_destination = Column(String(16), default="gateway", nullable=False) # 'gateway', 'wallet'
+    status = Column(String(32), default="pending", nullable=False, index=True) # 'pending', 'processing', 'completed', 'failed'
+    reason = Column(String(255), nullable=True)
+    failure_reason = Column(String(255), nullable=True)
+    processed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    payment = relationship("Payment")
+    booking = relationship("Booking")
+
+
+class TournamentPayment(Base):
+    __tablename__ = "tournament_payments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tournament_id = Column(Integer, ForeignKey("tournaments.id"), index=True, nullable=False)
+    registration_id = Column(Integer, ForeignKey("tournament_registrations.id"), unique=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    payment_id = Column(Integer, ForeignKey("payments.id"), unique=True, nullable=False)
+    currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
+    entry_fee_amount = Column(Numeric(12, 2), nullable=False)
+    commission_rate = Column(Numeric(5, 2), default=0, nullable=False, server_default=text("0"))
+    commission_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    organizer_share_amount = Column(Numeric(12, 2), default=0, nullable=False, server_default=text("0"))
+    status = Column(String(32), default="pending", nullable=False, index=True) # 'pending', 'paid', 'refunded', 'failed'
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    tournament = relationship("Tournament")
+    registration = relationship("TournamentRegistration")
+    payment = relationship("Payment")
+
+
+class WebhookEvent(Base):
+    __tablename__ = "webhook_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "event_id", name="uq_webhook_provider_event"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    provider = Column(String(32), nullable=False, index=True)
+    event_id = Column(String(128), nullable=False, index=True)
+    event_type = Column(String(128), nullable=False, index=True)
+    signature_valid = Column(Boolean, default=False, nullable=False, server_default=text("false"))
+    payload_hash = Column(String(64), nullable=False)
+    payload_json = Column(Text, nullable=False)
+    processing_status = Column(String(32), default="received", nullable=False, index=True) # 'received', 'processed', 'ignored', 'failed'
+    error_message = Column(Text, nullable=True)
+    processed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CouponRedemption(Base):
+    __tablename__ = "coupon_redemptions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    offer_id = Column(Integer, ForeignKey("offers.id"), index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    booking_id = Column(Integer, ForeignKey("bookings.id"), index=True, nullable=True)
+    discount_amount = Column(Numeric(12, 2), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    offer = relationship("Offer")
+    user = relationship("User")
+    booking = relationship("Booking")
 
 
 

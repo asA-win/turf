@@ -1,8 +1,10 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+import 'package:turf_app/core/providers/firebase_providers.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/features/auth/presentation/controllers/auth_controller.dart';
 
@@ -49,7 +51,16 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     try {
       final dio = ref.read(dioClientProvider);
       await dio.delete('/users/me');
-      await ref.read(authControllerProvider.notifier).logout();
+
+      // Best-effort client-side Firebase cleanup (backend Admin SDK also deletes Firebase user)
+      try {
+        final fbUser = ref.read(firebaseAuthProvider).currentUser;
+        if (fbUser != null) {
+          await fbUser.delete();
+        }
+      } catch (_) {}
+
+      await ref.read(authControllerProvider.notifier).logout(skipBackendRequest: true);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -58,12 +69,24 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
         ),
       );
       context.go('/welcome');
+    } on DioException catch (e) {
+      if (!mounted) return;
+      setState(() => _isDeleting = false);
+      final detail = e.response?.data is Map
+          ? e.response?.data['detail']?.toString()
+          : null;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(detail ?? 'Failed to delete account. Please try again.'),
+          backgroundColor: AppTheme.errorRed,
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() => _isDeleting = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Failed to delete account: $e'),
+        const SnackBar(
+          content: Text('Failed to delete account. Please try again.'),
           backgroundColor: AppTheme.errorRed,
         ),
       );

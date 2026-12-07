@@ -6,9 +6,11 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:turf_app/core/providers/api_client.dart';
 import 'package:turf_app/core/providers/firebase_providers.dart';
 import 'package:turf_app/core/services/local_chat_storage.dart';
+import 'package:turf_app/core/services/notification_service.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/services/session_manager.dart';
 import 'package:turf_app/features/admin/presentation/controllers/user_management_controller.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_navigation.dart';
 import 'package:turf_app/features/auth/presentation/controllers/auth_providers.dart';
 import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 import 'package:turf_app/features/booking/data/repositories/booking_repository.dart';
@@ -89,6 +91,11 @@ class AuthController extends _$AuthController {
       final cleanEmail = email.trim().toLowerCase();
       final cleanPassword = password.trim();
 
+      if (cleanEmail.isEmpty || cleanPassword.isEmpty) {
+        state = const AsyncValue.error('Please enter email and password', StackTrace.empty);
+        return null;
+      }
+
       // Tier 1: Direct FastAPI backend login
       try {
         final dio = ref.read(dioClientProvider);
@@ -132,7 +139,32 @@ class AuthController extends _$AuthController {
           return role;
         }
       } on DioException catch (dioErr) {
-        debugPrint('[BACKEND LOGIN NOTE] /auth/login status: ${dioErr.response?.statusCode}');
+        final statusCode = dioErr.response?.statusCode;
+        debugPrint('[BACKEND LOGIN NOTE] /auth/login status: $statusCode');
+
+        // Only fall back to Firebase Auth when backend rejects credentials / user missing;
+        // surface connectivity, timeout, rate-limit, and 5xx errors accurately.
+        if (statusCode != 401 && statusCode != 404) {
+          final data = dioErr.response?.data;
+          final detail = (data is Map && data['detail'] != null)
+              ? data['detail'].toString().trim()
+              : '';
+          final isNetworkOrTimeout = statusCode == null ||
+              dioErr.type == DioExceptionType.connectionTimeout ||
+              dioErr.type == DioExceptionType.receiveTimeout ||
+              dioErr.type == DioExceptionType.sendTimeout ||
+              dioErr.type == DioExceptionType.connectionError;
+
+          final errMsg = detail.isNotEmpty
+              ? detail
+              : isNetworkOrTimeout
+                  ? 'Unable to reach server. Please check your connection and try again.'
+                  : statusCode == 429
+                      ? 'Too many login attempts. Please wait and try again.'
+                      : 'Unable to sign in right now. Please try again.';
+          state = AsyncValue.error(errMsg, StackTrace.current);
+          return null;
+        }
       } catch (e) {
         debugPrint('[BACKEND LOGIN NOTE] /auth/login err: $e');
       }
@@ -333,8 +365,15 @@ class AuthController extends _$AuthController {
     bool completionInFlight = false;
     Timer? timeoutTimer;
 
-    final cleanDigits = phoneNumber.replaceAll(RegExp(r'[^0-9]'), '');
-    final formattedPhone = '+$cleanDigits';
+    final cleanPhone = normalizePhoneWithDialCode(phoneNumber, '+91');
+    final formattedPhone = cleanPhone ?? '+${phoneNumber.replaceAll(RegExp(r'[^0-9]'), '')}';
+    final normalizedDigits = formattedPhone.replaceAll(RegExp(r'[^0-9]'), '');
+    if (normalizedDigits.length < 8 || normalizedDigits.length > 15) {
+      return {
+        'success': false,
+        'error': 'Please enter a valid phone number (8 to 15 digits)',
+      };
+    }
 
     void finish(Map<String, dynamic> payload) {
       if (!resolved) {
@@ -613,37 +652,45 @@ class AuthController extends _$AuthController {
     }
   }
 
-  Future<void> logout() async {
+  Future<void> logout({bool skipBackendRequest = false}) async {
     final keepAliveLink = ref.keepAlive();
     try {
-      try {
-        String? logoutToken = await SessionManager.getToken();
-        if (logoutToken == null || logoutToken.isEmpty) {
-          firebase_auth.User? fbUser;
-          try {
-            fbUser = ref.read(firebaseAuthProvider).currentUser;
-          } catch (_) {}
-          if (fbUser != null) {
-            final fbToken = await fbUser.getIdToken();
-            if (fbToken != null && fbToken.trim().isNotEmpty) {
-              logoutToken = fbToken.trim();
+      if (!skipBackendRequest) {
+        try {
+          String? logoutToken = await SessionManager.getToken();
+          if (logoutToken == null || logoutToken.isEmpty) {
+            firebase_auth.User? fbUser;
+            try {
+              fbUser = ref.read(firebaseAuthProvider).currentUser;
+            } catch (_) {}
+            if (fbUser != null) {
+              final fbToken = await fbUser.getIdToken();
+              if (fbToken != null && fbToken.trim().isNotEmpty) {
+                logoutToken = fbToken.trim();
+              }
             }
           }
-        }
-        if (logoutToken != null && logoutToken.isNotEmpty) {
-          final dio = ref.read(dioClientProvider);
-          await dio
-              .post(
-                '/auth/logout',
-                options: Options(
-                  headers: {'Authorization': 'Bearer $logoutToken'},
-                  sendTimeout: const Duration(seconds: 2),
-                  receiveTimeout: const Duration(seconds: 2),
-                ),
-              )
-              .timeout(const Duration(seconds: 2));
-        }
-      } catch (_) {}
+          if (logoutToken != null && logoutToken.isNotEmpty) {
+            try {
+              await ref
+                  .read(notificationServiceProvider.notifier)
+                  .unregisterCurrentToken(authToken: logoutToken)
+                  .timeout(const Duration(seconds: 2));
+            } catch (_) {}
+            final dio = ref.read(dioClientProvider);
+            await dio
+                .post(
+                  '/auth/logout',
+                  options: Options(
+                    headers: {'Authorization': 'Bearer $logoutToken'},
+                    sendTimeout: const Duration(seconds: 2),
+                    receiveTimeout: const Duration(seconds: 2),
+                  ),
+                )
+                .timeout(const Duration(seconds: 2));
+          }
+        } catch (_) {}
+      }
       await _clearLocalUserState();
     } finally {
       keepAliveLink.close();

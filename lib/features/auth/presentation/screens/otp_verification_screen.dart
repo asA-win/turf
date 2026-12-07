@@ -29,8 +29,9 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
   final List<String> _otpDigits = ['', '', '', '', '', ''];
   int _currentIndex = 0;
   Timer? _timer;
-  int _secondsRemaining = 45;
+  int _secondsRemaining = 60;
   bool _isVerifying = false;
+  bool _isResending = false;
   String? _deliveredOtp;
   String? _verificationId;
   bool _isFirebase = false;
@@ -80,9 +81,13 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
     });
   }
 
-  void _startCountdown() {
+  void _startCountdown({bool notify = true}) {
     _timer?.cancel();
-    setState(() => _secondsRemaining = 45);
+    if (notify && mounted) {
+      setState(() => _secondsRemaining = 60);
+    } else {
+      _secondsRemaining = 60;
+    }
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) {
         timer.cancel();
@@ -103,7 +108,16 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
   }
 
   void _resendOtp() async {
-    final res = await ref.read(authControllerProvider.notifier).sendOtpUnified(widget.phoneNumber);
+    if (_secondsRemaining > 0 || _isResending) return;
+    setState(() => _isResending = true);
+    final Map<String, dynamic> res;
+    try {
+      res = await ref.read(authControllerProvider.notifier).sendOtpUnified(widget.phoneNumber);
+    } finally {
+      if (mounted) {
+        setState(() => _isResending = false);
+      }
+    }
     if (!mounted) return;
     if (res['success'] != true) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -376,7 +390,7 @@ class _OtpVerificationScreenState extends ConsumerState<OtpVerificationScreen> {
                     const SizedBox(height: 24),
                     Center(
                       child: TextButton(
-                        onPressed: _secondsRemaining == 0 ? _resendOtp : null,
+                        onPressed: (_secondsRemaining == 0 && !_isResending) ? _resendOtp : null,
                         child: Text.rich(
                           TextSpan(
                             text: "Didn't receive code? ",

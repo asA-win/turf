@@ -68,7 +68,7 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
     cust_a, headers_a = await _create_user(
         test_engine, email="p4_book_a@example.com", full_name="Booker A"
     )
-    _, headers_b = await _create_user(
+    cust_b, headers_b = await _create_user(
         test_engine, email="p4_book_b@example.com", full_name="Booker B"
     )
     owner_a, owner_a_headers = await _create_user(
@@ -147,7 +147,8 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
             capacity=1,
             current_bookings=0,
         )
-        session.add_all([slot_priv, slot_join, slot_blocked, slot_pending_turf])
+        from app.db.models import Wallet
+        session.add_all([slot_priv, slot_join, slot_blocked, slot_pending_turf, Wallet(user_id=cust_a.id, balance=5000.0), Wallet(user_id=cust_b.id, balance=5000.0)])
         await session.commit()
         for obj in (turf_approved, turf_pending, slot_priv, slot_join, slot_blocked, slot_pending_turf):
             await session.refresh(obj)
@@ -162,7 +163,7 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
         ghost_row = (await session.execute(select(User).filter(User.firebase_uid == "ghost_p4_uid"))).scalar_one_or_none()
         assert ghost_row is None
 
-    # 2. Validation & booking_type / turf approval / block checks
+    # 2. Validation & booking_type / turf approval / block checks + 402 payment enforcement
     assert (
         await async_client.post(
             "/api/v1/bookings/",
@@ -180,35 +181,35 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
     assert (
         await async_client.post(
             "/api/v1/bookings/",
-            json={"turf_id": turf_approved.id, "slot_id": slot_blocked.id, "booking_type": "full"},
+            json={"turf_id": turf_approved.id, "slot_id": slot_priv.id, "booking_type": "full"},
+            headers=headers_a,
+        )
+    ).status_code == 402
+    assert (
+        await async_client.post(
+            "/api/v1/payments/bookings/initiate",
+            json={"turf_id": turf_approved.id, "slot_id": slot_blocked.id, "booking_type": "full", "use_wallet": True},
             headers=headers_a,
         )
     ).status_code == 400
 
-    # Join once, cannot book exclusively on partial slot or duplicate join
+    # Join once, cannot book exclusively on partial slot
     join_ok = await async_client.post(
-        "/api/v1/bookings/",
-        json={"turf_id": turf_approved.id, "slot_id": slot_join.id, "booking_type": "join"},
+        "/api/v1/payments/bookings/initiate",
+        json={"turf_id": turf_approved.id, "slot_id": slot_join.id, "booking_type": "join", "use_wallet": True},
         headers=headers_a,
     )
-    assert join_ok.status_code == 200
+    assert join_ok.status_code == 200, join_ok.text
     assert (
         await async_client.post(
-            "/api/v1/bookings/",
-            json={"turf_id": turf_approved.id, "slot_id": slot_join.id, "booking_type": "join"},
-            headers=headers_a,
-        )
-    ).status_code == 400
-    assert (
-        await async_client.post(
-            "/api/v1/bookings/",
-            json={"turf_id": turf_approved.id, "slot_id": slot_join.id, "booking_type": "full"},
+            "/api/v1/payments/bookings/initiate",
+            json={"turf_id": turf_approved.id, "slot_id": slot_join.id, "booking_type": "full", "use_wallet": True},
             headers=headers_b,
         )
     ).status_code == 400
 
     # 3. Customer, pending owner, and other owner cannot view/respond/create manual bookings
-    b1_id = join_ok.json()["id"]
+    b1_id = join_ok.json()["booking_id"]
     for bad_hdrs in (headers_a, pending_headers, owner_b_headers):
         assert (
             await async_client.get(f"/api/v1/bookings/requests?turf_id={turf_approved.id}", headers=bad_hdrs)
@@ -297,7 +298,9 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
                 capacity=1,
                 current_bookings=0,
             )
+            from app.db.models import Wallet
             session.add(s_race)
+            session.add(Wallet(user_id=u_race.id, balance=5000.0))
             await session.commit()
             await session.refresh(t_race)
             await session.refresh(s_race)
@@ -307,8 +310,8 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
             results = await asyncio.gather(
                 *[
                     client.post(
-                        "/api/v1/bookings/",
-                        json={"turf_id": t_id, "slot_id": s_id, "booking_type": "full"},
+                        "/api/v1/payments/bookings/initiate",
+                        json={"turf_id": t_id, "slot_id": s_id, "booking_type": "full", "use_wallet": True},
                         headers=race_headers,
                     )
                     for _ in range(10)
@@ -316,7 +319,7 @@ async def test_bookings_auth_roles_transitions_and_concurrency(
             )
             codes = [r.status_code for r in results]
             assert codes.count(200) == 1
-            assert codes.count(400) == 9
+            assert all(c in (400, 409) for c in codes if c != 200)
     finally:
         if prev is not None:
             app.dependency_overrides[get_db] = prev

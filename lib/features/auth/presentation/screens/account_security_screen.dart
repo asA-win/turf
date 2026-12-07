@@ -1,9 +1,12 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+import 'package:turf_app/core/services/realtime_service.dart';
+import 'package:turf_app/core/services/session_manager.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 
 class AccountSecurityScreen extends ConsumerStatefulWidget {
@@ -55,11 +58,6 @@ class _AccountSecurityScreenState extends ConsumerState<AccountSecurityScreen> {
 
   void _openChangePasswordModal() {
     final messenger = ScaffoldMessenger.of(context);
-    final oldPassController = TextEditingController();
-    final newPassController = TextEditingController();
-    final formKey = GlobalKey<FormState>();
-    bool isSubmitting = false;
-
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -67,92 +65,15 @@ class _AccountSecurityScreenState extends ConsumerState<AccountSecurityScreen> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => Padding(
-          padding: EdgeInsets.only(
-            left: 24,
-            right: 24,
-            top: 24,
-            bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
-          ),
-          child: Form(
-            key: formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Change Password',
-                  style: GoogleFonts.poppins(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                TextFormField(
-                  controller: oldPassController,
-                  obscureText: true,
-                  style: GoogleFonts.poppins(color: Colors.white),
-                  decoration: const InputDecoration(
-                    labelText: 'Current Password',
-                    prefixIcon: Icon(Icons.lock_outline, color: AppTheme.primaryGreen),
-                  ),
-                  validator: (v) => (v == null || v.isEmpty) ? 'Enter current password' : null,
-                ),
-                const SizedBox(height: 12),
-                TextFormField(
-                  controller: newPassController,
-                  obscureText: true,
-                  style: GoogleFonts.poppins(color: Colors.white),
-                  decoration: const InputDecoration(
-                    labelText: 'New Password',
-                    prefixIcon: Icon(Icons.lock, color: AppTheme.primaryGreen),
-                  ),
-                  validator: (v) => (v == null || v.length < 6) ? 'Password must be at least 6 characters' : null,
-                ),
-                const SizedBox(height: 20),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    onPressed: isSubmitting
-                        ? null
-                        : () async {
-                            if (!formKey.currentState!.validate()) return;
-                            setModalState(() => isSubmitting = true);
-                            try {
-                              final dio = ref.read(dioClientProvider);
-                              await dio.post('/auth/change-password', data: {
-                                'old_password': oldPassController.text.trim(),
-                                'new_password': newPassController.text.trim(),
-                              });
-                              if (!ctx.mounted) return;
-                              Navigator.pop(ctx);
-                              messenger.showSnackBar(
-                                const SnackBar(
-                                  content: Text('Password changed successfully!'),
-                                  backgroundColor: AppTheme.primaryGreen,
-                                ),
-                              );
-                            } catch (e) {
-                              setModalState(() => isSubmitting = false);
-                              messenger.showSnackBar(
-                                SnackBar(
-                                  content: Text('Failed to change password: $e'),
-                                  backgroundColor: AppTheme.errorRed,
-                                ),
-                              );
-                            }
-                          },
-                    child: isSubmitting
-                        ? const CircularProgressIndicator(color: Colors.white)
-                        : const Text('Update Password'),
-                  ),
-                ),
-              ],
+      builder: (ctx) => _ChangePasswordSheet(
+        onSuccess: () {
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text('Password changed successfully!'),
+              backgroundColor: AppTheme.primaryGreen,
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -171,7 +92,7 @@ class _AccountSecurityScreenState extends ConsumerState<AccountSecurityScreen> {
       body: SafeArea(
         child: _isLoading
             ? const Center(child: CircularProgressIndicator(color: AppTheme.primaryGreen))
-            : Padding(
+            : SingleChildScrollView(
                 padding: const EdgeInsets.all(24.0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -238,7 +159,7 @@ class _AccountSecurityScreenState extends ConsumerState<AccountSecurityScreen> {
                       trailing: const Icon(Icons.arrow_forward_ios, size: 14, color: AppTheme.textGrey),
                       onTap: _openChangePasswordModal,
                     ),
-                    const Spacer(),
+                    const SizedBox(height: 24),
                     ElevatedButton(
                       onPressed: _savePreferences,
                       child: const Text('Save Security Settings'),
@@ -282,6 +203,136 @@ class _AccountSecurityScreenState extends ConsumerState<AccountSecurityScreen> {
             onChanged: onChanged,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _ChangePasswordSheet extends ConsumerStatefulWidget {
+  final VoidCallback onSuccess;
+
+  const _ChangePasswordSheet({required this.onSuccess});
+
+  @override
+  ConsumerState<_ChangePasswordSheet> createState() => _ChangePasswordSheetState();
+}
+
+class _ChangePasswordSheetState extends ConsumerState<_ChangePasswordSheet> {
+  final _formKey = GlobalKey<FormState>();
+  final _oldPassController = TextEditingController();
+  final _newPassController = TextEditingController();
+  bool _isSubmitting = false;
+  String? _modalError;
+
+  @override
+  void dispose() {
+    _oldPassController.dispose();
+    _newPassController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_formKey.currentState!.validate()) return;
+    setState(() {
+      _isSubmitting = true;
+      _modalError = null;
+    });
+    try {
+      final dio = ref.read(dioClientProvider);
+      final res = await dio.post('/auth/change-password', data: {
+        'old_password': _oldPassController.text.trim(),
+        'new_password': _newPassController.text.trim(),
+      });
+      final freshToken = res.data is Map ? res.data['access_token']?.toString() : null;
+      if (freshToken != null && freshToken.isNotEmpty) {
+        await SessionManager.saveSession(token: freshToken);
+        try {
+          ref.read(realtimeServiceProvider).reconnectAll();
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      Navigator.pop(context);
+      widget.onSuccess();
+    } on DioException catch (e) {
+      final detail = e.response?.data is Map ? e.response?.data['detail']?.toString() : null;
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _modalError = detail ?? 'Failed to change password. Please try again.';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isSubmitting = false;
+        _modalError = 'Failed to change password. Please try again.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 24,
+        right: 24,
+        top: 24,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Change Password',
+              style: GoogleFonts.poppins(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: Colors.white,
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _oldPassController,
+              obscureText: true,
+              style: GoogleFonts.poppins(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Current Password',
+                prefixIcon: Icon(Icons.lock_outline, color: AppTheme.primaryGreen),
+              ),
+              validator: (v) => (v == null || v.trim().isEmpty) ? 'Enter current password' : null,
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _newPassController,
+              obscureText: true,
+              style: GoogleFonts.poppins(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'New Password',
+                prefixIcon: Icon(Icons.lock, color: AppTheme.primaryGreen),
+              ),
+              validator: (v) => (v == null || v.trim().length < 6) ? 'Password must be at least 6 characters' : null,
+            ),
+            if (_modalError != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _modalError!,
+                style: GoogleFonts.poppins(color: AppTheme.errorRed, fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 20),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: _isSubmitting ? null : _submit,
+                child: _isSubmitting
+                    ? const CircularProgressIndicator(color: Colors.white)
+                    : const Text('Update Password'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     CLOUDINARY_API_SECRET: Optional[str] = None
     UPLOAD_DIR: str = "uploads"
 
+    # Payment Gateway & Marketplace Commission Config
+    PAYMENT_GATEWAY_PROVIDER: str = "razorpay"
+    ALLOW_TEST_PAYMENT_SIMULATION: bool = False
+    RAZORPAY_KEY_ID: Optional[str] = None
+    RAZORPAY_KEY_SECRET: Optional[str] = None
+    RAZORPAY_WEBHOOK_SECRET: Optional[str] = None
+    DEFAULT_CURRENCY: str = "INR"
+    DEFAULT_PLATFORM_COMMISSION_RATE: float = 10.0
+    DEFAULT_TAX_RATE: float = 0.0
+
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
     def ensure_async_prefix(cls, v: str) -> str:
@@ -112,6 +122,14 @@ class Settings(BaseSettings):
             if self.ALLOW_DEV_OTP or env_allow_dev_otp:
                 raise ValueError(
                     "ALLOW_DEV_OTP cannot be enabled in production/staging environments."
+                )
+            if (self.PAYMENT_GATEWAY_PROVIDER or "").strip().lower() in ("mock", "mock_test", "demo"):
+                raise ValueError(
+                    "Mock payment gateway cannot be used in production/staging environments."
+                )
+            if self.ALLOW_TEST_PAYMENT_SIMULATION:
+                raise ValueError(
+                    "ALLOW_TEST_PAYMENT_SIMULATION cannot be enabled in production/staging environments."
                 )
             admin_pw = (self.ADMIN_PASSWORD or "").strip()
             if admin_pw:

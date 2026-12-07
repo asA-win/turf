@@ -216,24 +216,10 @@ class _WalletScreenState extends ConsumerState<WalletScreen> {
               height: 48,
               child: ElevatedButton(
                 onPressed: () {
-                  final amt = double.tryParse(amtController.text.trim()) ?? 0.0;
-                  final phone = phoneController.text.trim();
-                  if (phone.isEmpty || amt <= 0) return;
-
-                  final currentBal = ref.read(walletProvider).balance;
-                  if (currentBal < amt) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Insufficient balance. Please top up first.')),
-                    );
-                    return;
-                  }
-
-                  ref.read(walletProvider.notifier).deduct(amt, 'Transfer to $phone');
                   Navigator.pop(ctx);
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('₹${amt.toInt()} sent to $phone successfully!'),
-                      backgroundColor: AppTheme.primaryGreen,
+                    const SnackBar(
+                      content: Text('Peer-to-peer wallet transfers are disabled. Use your wallet balance directly at checkout.'),
                     ),
                   );
                 },

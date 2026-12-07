@@ -70,6 +70,7 @@ async def run_auto_migrations():
                     ("document_url", "VARCHAR"),
                     ("contact_phone", "VARCHAR"),
                     ("created_at", "TIMESTAMP"),
+                    ("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"),
                 ]
                 for col_name, col_type in turf_additions:
                     if col_name not in turf_cols:
@@ -90,6 +91,9 @@ async def run_auto_migrations():
                     except Exception: pass
                 if "locked_by" not in slot_cols:
                     try: await conn.execute(text("ALTER TABLE slots ADD COLUMN locked_by INTEGER REFERENCES users(id)"))
+                    except Exception: pass
+                if "is_blocked" not in slot_cols:
+                    try: await conn.execute(text("ALTER TABLE slots ADD COLUMN is_blocked BOOLEAN NOT NULL DEFAULT 0"))
                     except Exception: pass
 
                 match_cols_res = await conn.execute(text("PRAGMA table_info(matches)"))
@@ -214,7 +218,45 @@ async def run_auto_migrations():
                 except Exception as e:
                     logger.debug(f"SQLite otp_codes pragma note: {e}")
 
+                try:
+                    booking_cols_res = await conn.execute(text("PRAGMA table_info(bookings)"))
+                    booking_cols = {row[1] for row in booking_cols_res.fetchall()}
+                    booking_additions = [
+                        ("duration_minutes", "INTEGER DEFAULT 60"),
+                        ("player_count", "INTEGER DEFAULT 1"),
+                        ("extras", "TEXT"),
+                        ("pass_code", "VARCHAR"),
+                        ("checked_in_at", "TIMESTAMP"),
+                        ("checked_in_by", "INTEGER"),
+                        ("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"),
+                        ("base_amount", "NUMERIC(12,2)"),
+                        ("discount_amount", "NUMERIC(12,2) NOT NULL DEFAULT 0"),
+                        ("tax_amount", "NUMERIC(12,2) NOT NULL DEFAULT 0"),
+                        ("gateway_fee_amount", "NUMERIC(12,2) NOT NULL DEFAULT 0"),
+                        ("commission_rate", "NUMERIC(5,2)"),
+                        ("commission_amount", "NUMERIC(12,2) NOT NULL DEFAULT 0"),
+                        ("owner_share_amount", "NUMERIC(12,2) NOT NULL DEFAULT 0"),
+                        ("offer_id", "INTEGER"),
+                        ("coupon_code", "VARCHAR(64)"),
+                        ("payment_status", "VARCHAR(32) NOT NULL DEFAULT 'pending'"),
+                        ("payment_method", "VARCHAR(32)"),
+                        ("refund_status", "VARCHAR(32) NOT NULL DEFAULT 'none'"),
+                        ("cancellation_reason", "VARCHAR(255)"),
+                        ("cancelled_at", "TIMESTAMP"),
+                        ("created_at", "TIMESTAMP"),
+                    ]
+                    for col_name, col_type in booking_additions:
+                        if col_name not in booking_cols:
+                            try:
+                                await conn.execute(text(f"ALTER TABLE bookings ADD COLUMN {col_name} {col_type}"))
+                                logger.info(f"SQLite auto-migration: Added bookings.{col_name}")
+                            except Exception as e:
+                                logger.debug(f"SQLite bookings col add note ({col_name}): {e}")
+                except Exception as e:
+                    logger.debug(f"SQLite bookings pragma note: {e}")
+
                 sqlite_new_table_statements = [
+                    "CREATE INDEX IF NOT EXISTS ix_bookings_pass_code ON bookings (pass_code)",
                     """CREATE TABLE IF NOT EXISTS stock_holdings (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         user_id INTEGER NOT NULL REFERENCES users(id),
@@ -268,8 +310,10 @@ async def run_auto_migrations():
                 "ALTER TABLE turfs ADD COLUMN IF NOT EXISTS document_url VARCHAR",
                 "ALTER TABLE turfs ADD COLUMN IF NOT EXISTS contact_phone VARCHAR",
                 "ALTER TABLE turfs ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE turfs ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'INR'",
                 "ALTER TABLE slots ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP",
                 "ALTER TABLE slots ADD COLUMN IF NOT EXISTS locked_by INTEGER REFERENCES users(id)",
+                "ALTER TABLE slots ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE matches ADD COLUMN IF NOT EXISTS creator_id INTEGER REFERENCES users(id)",
                 "ALTER TABLE matches ADD COLUMN IF NOT EXISTS turf_id INTEGER REFERENCES turfs(id)",
                 "ALTER TABLE matches ADD COLUMN IF NOT EXISTS title VARCHAR",
@@ -338,6 +382,29 @@ async def run_auto_migrations():
                 "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS purpose VARCHAR DEFAULT 'login'",
                 "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0",
                 "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS duration_minutes INTEGER DEFAULT 60",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS player_count INTEGER DEFAULT 1",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS extras TEXT",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS pass_code VARCHAR",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS checked_in_at TIMESTAMP",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS checked_in_by INTEGER",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'INR'",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS base_amount NUMERIC(12,2)",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS discount_amount NUMERIC(12,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS tax_amount NUMERIC(12,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS gateway_fee_amount NUMERIC(12,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS commission_rate NUMERIC(5,2)",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS owner_share_amount NUMERIC(12,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS offer_id INTEGER",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS coupon_code VARCHAR(64)",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_status VARCHAR(32) NOT NULL DEFAULT 'pending'",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_method VARCHAR(32)",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_status VARCHAR(32) NOT NULL DEFAULT 'none'",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancellation_reason VARCHAR(255)",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                "CREATE INDEX IF NOT EXISTS ix_bookings_pass_code ON bookings (pass_code)",
                 """CREATE TABLE IF NOT EXISTS stock_holdings (
                     id SERIAL PRIMARY KEY,
                     user_id INTEGER NOT NULL REFERENCES users(id),

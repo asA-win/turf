@@ -18,14 +18,21 @@ typedef WsChannelFactory = WebSocketChannel Function(
 });
 
 class RealtimeService {
+  static const int maxReconnectDelaySeconds = 30;
+
   final WsChannelFactory _channelFactory;
   final Future<String?> Function({bool forceRefresh})? _tokenProvider;
+  final Duration Function(int attempts)? _reconnectDelayProvider;
   final Map<String, WebSocketChannel> _channels = {};
   final Map<String, StreamController<Map<String, dynamic>>> _controllers = {};
   final Map<String, int> _reconnectAttempts = {};
   final Map<String, int> _authFailureCounts = {};
   final Map<String, String> _lastTokens = {};
   final Map<String, Timer> _reconnectTimers = {};
+  final Set<String> _connectingPaths = {};
+  final Set<String> _deliberatelyDisconnected = {};
+  final Set<String> _wasDisconnected = {};
+  final StreamController<String> _reconnectedController = StreamController<String>.broadcast();
   Timer? _heartbeatTimer;
   String? _lastActivePath;
   bool _isDisposed = false;
@@ -33,9 +40,19 @@ class RealtimeService {
   RealtimeService({
     WsChannelFactory? channelFactory,
     Future<String?> Function({bool forceRefresh})? tokenProvider,
+    Duration Function(int attempts)? reconnectDelayProvider,
   })  : _channelFactory = channelFactory ?? _defaultChannelFactory,
-        _tokenProvider = tokenProvider {
+        _tokenProvider = tokenProvider,
+        _reconnectDelayProvider = reconnectDelayProvider {
     _startHeartbeat();
+  }
+
+  Stream<String> get onReconnected => _reconnectedController.stream;
+
+  static int calculateReconnectDelaySeconds(int attempts) {
+    final shift = attempts < 0 ? 0 : (attempts > 4 ? 4 : attempts);
+    final exp = 2 * (1 << shift); // 2, 4, 8, 16, 32 -> capped at 30
+    return exp > maxReconnectDelaySeconds ? maxReconnectDelaySeconds : exp;
   }
 
   static WebSocketChannel _defaultChannelFactory(
@@ -111,6 +128,7 @@ class RealtimeService {
       return closedController.stream;
     }
     _lastActivePath = path;
+    _deliberatelyDisconnected.remove(path);
 
     if (_controllers.containsKey(path) && !_controllers[path]!.isClosed) {
       if (!_channels.containsKey(path)) {
@@ -120,7 +138,14 @@ class RealtimeService {
       return _controllers[path]!.stream;
     }
 
-    final controller = StreamController<Map<String, dynamic>>.broadcast();
+    late final StreamController<Map<String, dynamic>> controller;
+    controller = StreamController<Map<String, dynamic>>.broadcast(
+      onCancel: () {
+        if (!_isDisposed && _controllers[path] == controller && !controller.hasListener) {
+          disconnectChannel(path);
+        }
+      },
+    );
     _controllers[path] = controller;
     _reconnectAttempts[path] = 0;
     _authFailureCounts[path] = 0;
@@ -135,62 +160,97 @@ class RealtimeService {
     StreamController<Map<String, dynamic>> controller, {
     String? overrideToken,
   }) async {
-    if (_isDisposed || controller.isClosed || !_controllers.containsKey(path)) return;
-    final token = (overrideToken != null && overrideToken.isNotEmpty)
-        ? overrideToken
-        : await _resolveAuthToken();
-    if (token == null || token.isEmpty) {
-      debugPrint('Realtime connection skipped [$path]: missing auth token');
+    if (_isDisposed ||
+        controller.isClosed ||
+        !_controllers.containsKey(path) ||
+        _deliberatelyDisconnected.contains(path)) {
       return;
     }
-    if (_isDisposed || controller.isClosed || !_controllers.containsKey(path)) return;
-
-    final wsUrl = '${getBaseWsUrl()}/$path';
-    _lastTokens[path] = token;
-
+    if (_connectingPaths.contains(path)) return;
+    _connectingPaths.add(path);
     try {
-      final uri = Uri.parse(wsUrl);
-      final channel = kIsWeb
-          ? _channelFactory(uri, protocols: ['bearer.$token'])
-          : _channelFactory(uri, headers: {'Authorization': 'Bearer $token'});
-      _channels[path] = channel;
+      final token = (overrideToken != null && overrideToken.isNotEmpty)
+          ? overrideToken
+          : await _resolveAuthToken();
+      if (token == null || token.isEmpty) {
+        debugPrint('Realtime connection skipped [$path]: missing auth token');
+        return;
+      }
+      if (_isDisposed ||
+          controller.isClosed ||
+          !_controllers.containsKey(path) ||
+          _deliberatelyDisconnected.contains(path)) {
+        return;
+      }
 
-      channel.stream.listen(
-        (data) {
-          _reconnectAttempts[path] = 0;
-          _authFailureCounts[path] = 0;
-          try {
-            final jsonMap = jsonDecode(data as String) as Map<String, dynamic>;
-            if (jsonMap['type'] == 'pong') {
-              return; // Keepalive response handled
+      final wsUrl = '${getBaseWsUrl()}/$path';
+      _lastTokens[path] = token;
+
+      try {
+        final uri = Uri.parse(wsUrl);
+        final channel = kIsWeb
+            ? _channelFactory(uri, protocols: ['bearer.$token'])
+            : _channelFactory(uri, headers: {'Authorization': 'Bearer $token'});
+        final previous = _channels.remove(path);
+        try {
+          previous?.sink.close();
+        } catch (_) {}
+        _channels[path] = channel;
+
+        if (_wasDisconnected.remove(path) && !_reconnectedController.isClosed) {
+          _reconnectedController.add(path);
+        }
+
+        channel.stream.listen(
+          (data) {
+            _reconnectAttempts[path] = 0;
+            _authFailureCounts[path] = 0;
+            try {
+              final jsonMap = jsonDecode(data as String) as Map<String, dynamic>;
+              if (jsonMap['type'] == 'pong') {
+                return; // Keepalive response handled
+              }
+              if (!_isDisposed && !controller.isClosed) {
+                controller.add(jsonMap);
+              }
+            } catch (e) {
+              debugPrint('Realtime parse error [$path]: $e');
             }
-            if (!_isDisposed && !controller.isClosed) {
-              controller.add(jsonMap);
+          },
+          onError: (err) {
+            debugPrint('Realtime connection error [$path]: $err');
+            if (_channels[path] == channel) {
+              _channels.remove(path);
             }
-          } catch (e) {
-            debugPrint('Realtime parse error [$path]: $e');
-          }
-        },
-        onError: (err) {
-          debugPrint('Realtime connection error [$path]: $err');
-          _channels.remove(path);
-          if (!_isDisposed) _scheduleReconnect(path, controller);
-        },
-        onDone: () {
-          final closeCode = channel.closeCode;
-          debugPrint('Realtime connection closed [$path] (code: $closeCode)');
-          _channels.remove(path);
-          if (_isDisposed) return;
-          if (closeCode == 1008) {
-            unawaited(_handleAuthRejection(path, controller));
-            return;
-          }
+            if (!_isDisposed && !_deliberatelyDisconnected.contains(path)) {
+              _wasDisconnected.add(path);
+              _scheduleReconnect(path, controller);
+            }
+          },
+          onDone: () {
+            final closeCode = channel.closeCode;
+            debugPrint('Realtime connection closed [$path] (code: $closeCode)');
+            if (_channels[path] == channel) {
+              _channels.remove(path);
+            }
+            if (_isDisposed || _deliberatelyDisconnected.contains(path)) return;
+            if (closeCode == 1008) {
+              unawaited(_handleAuthRejection(path, controller));
+              return;
+            }
+            _wasDisconnected.add(path);
+            _scheduleReconnect(path, controller);
+          },
+        );
+      } catch (e) {
+        debugPrint('Realtime connection failed [$path]: $e');
+        if (!_isDisposed && !_deliberatelyDisconnected.contains(path)) {
+          _wasDisconnected.add(path);
           _scheduleReconnect(path, controller);
-        },
-      );
-    } catch (e) {
-      debugPrint('Realtime connection failed [$path]: $e');
-      if (!_isDisposed) _scheduleReconnect(path, controller);
+        }
+      }
+    } finally {
+      _connectingPaths.remove(path);
     }
   }
 
@@ -217,15 +277,22 @@ class RealtimeService {
 
   void _scheduleReconnect(String path, StreamController<Map<String, dynamic>> controller) {
     if (_isDisposed || controller.isClosed) return;
-    if (!_controllers.containsKey(path)) return; // Disconnected deliberately
+    if (!_controllers.containsKey(path) || _deliberatelyDisconnected.contains(path)) return;
 
     _reconnectTimers[path]?.cancel();
     final attempts = _reconnectAttempts[path] ?? 0;
     _reconnectAttempts[path] = attempts + 1;
-    final delaySeconds = (attempts < 5) ? (2 * (attempts + 1)).clamp(2, 15) : 15;
+    final delay = _reconnectDelayProvider != null
+        ? _reconnectDelayProvider(attempts)
+        : Duration(seconds: calculateReconnectDelaySeconds(attempts));
 
-    _reconnectTimers[path] = Timer(Duration(seconds: delaySeconds), () {
-      if (_isDisposed || controller.isClosed || !_controllers.containsKey(path)) return;
+    _reconnectTimers[path] = Timer(delay, () {
+      if (_isDisposed ||
+          controller.isClosed ||
+          !_controllers.containsKey(path) ||
+          _deliberatelyDisconnected.contains(path)) {
+        return;
+      }
       debugPrint('Attempting realtime reconnect to [$path] (attempt ${attempts + 1})...');
       _openChannel(path, controller);
     });
@@ -233,6 +300,7 @@ class RealtimeService {
 
   void reconnectAll() {
     if (_isDisposed) return;
+    _deliberatelyDisconnected.clear();
     for (final entry in _controllers.entries.toList()) {
       final path = entry.key;
       final controller = entry.value;
@@ -240,6 +308,7 @@ class RealtimeService {
       _reconnectTimers.remove(path)?.cancel();
       _reconnectAttempts[path] = 0;
       _authFailureCounts[path] = 0;
+      _wasDisconnected.remove(path);
       final existing = _channels.remove(path);
       try {
         existing?.sink.close();
@@ -249,13 +318,17 @@ class RealtimeService {
   }
 
   void disconnectAll() {
+    _deliberatelyDisconnected.addAll(_controllers.keys);
+    _deliberatelyDisconnected.addAll(_channels.keys);
     for (final timer in _reconnectTimers.values) {
       timer.cancel();
     }
     _reconnectTimers.clear();
     _reconnectAttempts.clear();
     _authFailureCounts.clear();
+    _connectingPaths.clear();
     _lastTokens.clear();
+    _wasDisconnected.clear();
     final channelsToClose = List<WebSocketChannel>.from(_channels.values);
     _channels.clear();
     for (final channel in channelsToClose) {
@@ -293,8 +366,13 @@ class RealtimeService {
   bool isConnected(String path) => _channels.containsKey(path);
 
   void disconnectChannel(String path) {
+    _deliberatelyDisconnected.add(path);
+    _connectingPaths.remove(path);
     _reconnectTimers.remove(path)?.cancel();
     _reconnectAttempts.remove(path);
+    _authFailureCounts.remove(path);
+    _lastTokens.remove(path);
+    _wasDisconnected.remove(path);
     final channel = _channels.remove(path);
     try {
       channel?.sink.close();
@@ -309,24 +387,9 @@ class RealtimeService {
     _isDisposed = true;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
-    for (final timer in _reconnectTimers.values) {
-      timer.cancel();
-    }
-    _reconnectTimers.clear();
-    _reconnectAttempts.clear();
-    final channelsToClose = List<WebSocketChannel>.from(_channels.values);
-    _channels.clear();
-    for (final channel in channelsToClose) {
-      try {
-        channel.sink.close();
-      } catch (_) {}
-    }
-    final controllersToClose = List<StreamController<Map<String, dynamic>>>.from(_controllers.values);
-    _controllers.clear();
-    for (final controller in controllersToClose) {
-      try {
-        controller.close();
-      } catch (_) {}
+    disconnectAll();
+    if (!_reconnectedController.isClosed) {
+      _reconnectedController.close();
     }
   }
 }

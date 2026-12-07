@@ -1,7 +1,7 @@
 import pytest
 from datetime import datetime, timedelta
 from app.core.security import create_access_token
-from app.db.models import Turf, Slot
+from app.db.models import Turf, Slot, Wallet
 
 @pytest.mark.asyncio
 async def test_full_auth_to_booking_flow(async_client, test_engine):
@@ -78,18 +78,35 @@ async def test_full_auth_to_booking_flow(async_client, test_engine):
     assert slots_res.status_code == 200
     assert len(slots_res.json()) >= 1
 
-    # Step 6: Create Booking (requires auth header)
+    # Step 6: Direct booking without payment returns 402; paid booking via /payments/bookings/initiate succeeds
     booking_payload = {
         "turf_id": turf_id,
         "slot_id": slot_id,
         "booking_type": "full"
     }
-    booking_res = await async_client.post("/api/v1/bookings/", json=booking_payload, headers=auth_headers)
+    unpaid_res = await async_client.post("/api/v1/bookings/", json=booking_payload, headers=auth_headers)
+    assert unpaid_res.status_code == 402
+
+    # Credit user's wallet in DB for checkout
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy import select
+    SessionLocal = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    async with SessionLocal() as session:
+        w = (await session.execute(select(Wallet).filter(Wallet.user_id == user_data["id"]))).scalar_one()
+        w.balance = 5000.0
+        session.add(w)
+        await session.commit()
+
+    booking_res = await async_client.post(
+        "/api/v1/payments/bookings/initiate",
+        json={**booking_payload, "use_wallet": True},
+        headers=auth_headers,
+    )
     assert booking_res.status_code == 200, booking_res.text
     booking_data = booking_res.json()
-    assert booking_data["turf_id"] == turf_id
-    assert booking_data["slot_id"] == slot_id
-    booking_id = booking_data["id"]
+    assert booking_data["booking_status"] == "confirmed"
+    booking_id = booking_data["booking_id"]
 
     # Step 7: Retrieve My Bookings
     my_bookings_res = await async_client.get("/api/v1/bookings/my-bookings", headers=auth_headers)

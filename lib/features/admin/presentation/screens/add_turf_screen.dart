@@ -1,7 +1,9 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/providers/api_client.dart';
 import 'package:turf_app/features/turf_details/domain/models/turf.dart';
@@ -35,6 +37,62 @@ class _AddTurfScreenState extends ConsumerState<AddTurfScreen> {
   final List<String> _availableAmenities = ['Parking', 'UPI', 'Water', 'Washroom', 'CCTV', 'Changing Room', 'Locker', 'First Aid'];
 
   bool _isLoading = false;
+  bool _isUploadingImage = false;
+
+  Future<void> _pickAndUploadImage() async {
+    final picker = ImagePicker();
+    final picked = await picker.pickImage(source: ImageSource.gallery, maxWidth: 1600, imageQuality: 85);
+    if (picked == null) return;
+
+    final name = picked.name.toLowerCase();
+    final ext = name.contains('.') ? name.split('.').last : '';
+    if (!{'jpg', 'jpeg', 'png', 'webp'}.contains(ext)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Only JPEG, PNG, and WEBP images are allowed.')),
+        );
+      }
+      return;
+    }
+
+    final bytes = await picked.readAsBytes();
+    if (bytes.isEmpty || bytes.length > 5 * 1024 * 1024) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Image must be non-empty and under 5 MB.')),
+        );
+      }
+      return;
+    }
+
+    setState(() => _isUploadingImage = true);
+    try {
+      final dio = ref.read(dioClientProvider);
+      final formData = FormData.fromMap({
+        'file': MultipartFile.fromBytes(bytes, filename: picked.name),
+      });
+      final res = await dio.post(
+        '/upload/',
+        data: formData,
+        options: Options(contentType: 'multipart/form-data'),
+      );
+      final url = (res.data is Map) ? res.data['url']?.toString() : null;
+      if (url != null && url.isNotEmpty && mounted) {
+        setState(() => _imageUrlController.text = url);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Image uploaded successfully!')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Upload failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isUploadingImage = false);
+    }
+  }
 
   @override
   void initState() {
@@ -230,9 +288,23 @@ class _AddTurfScreenState extends ConsumerState<AddTurfScreen> {
                 validator: (value) => value!.isEmpty ? 'Please enter a price' : null,
               ),
               const SizedBox(height: 16),
-              TextFormField(
-                controller: _imageUrlController,
-                decoration: const InputDecoration(labelText: 'Image URL'),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextFormField(
+                      controller: _imageUrlController,
+                      decoration: const InputDecoration(labelText: 'Uploaded Image URL'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  ElevatedButton.icon(
+                    onPressed: _isUploadingImage ? null : _pickAndUploadImage,
+                    icon: _isUploadingImage
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.upload_file),
+                    label: Text(_isUploadingImage ? 'Uploading' : 'Upload'),
+                  ),
+                ],
               ),
               const SizedBox(height: 16),
               Row(

@@ -20,12 +20,19 @@ class MyBookingsScreen extends ConsumerStatefulWidget {
 
 class _MyBookingsScreenState extends ConsumerState<MyBookingsScreen> {
   StreamSubscription<Map<String, dynamic>>? _bookingUpdatesSub;
+  StreamSubscription<String>? _reconnectSub;
 
   @override
   void initState() {
     super.initState();
-    _bookingUpdatesSub = ref.read(realtimeServiceProvider).connectToChannel('booking_updates').listen((event) {
+    final realtime = ref.read(realtimeServiceProvider);
+    _bookingUpdatesSub = realtime.connectToChannel('booking_updates').listen((event) {
       if (mounted) {
+        ref.invalidate(fetchMyBookingsProvider);
+      }
+    });
+    _reconnectSub = realtime.onReconnected.listen((channel) {
+      if (mounted && channel == 'booking_updates') {
         ref.invalidate(fetchMyBookingsProvider);
       }
     });
@@ -34,6 +41,7 @@ class _MyBookingsScreenState extends ConsumerState<MyBookingsScreen> {
   @override
   void dispose() {
     _bookingUpdatesSub?.cancel();
+    _reconnectSub?.cancel();
     super.dispose();
   }
 
@@ -210,9 +218,9 @@ class BookingCard extends ConsumerWidget {
                 height: 140,
                 width: double.infinity,
                 color: const Color(0xFF152219),
-                child: booking.turf?.imageUrl != null
+                child: (booking.turf?.imageUrl ?? booking.turfImageUrl) != null
                     ? Image.network(
-                        booking.turf!.imageUrl!,
+                        (booking.turf?.imageUrl ?? booking.turfImageUrl)!,
                         fit: BoxFit.cover,
                         errorBuilder: (_, __, ___) => const Center(
                           child: Icon(Icons.sports_soccer, size: 48, color: AppTheme.primaryGreen),
@@ -233,7 +241,7 @@ class BookingCard extends ConsumerWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          booking.turf?.name ?? 'Turf #${booking.turfId}',
+                          booking.turf?.name ?? booking.turfName ?? 'Turf #${booking.turfId}',
                           style: GoogleFonts.poppins(
                             fontSize: 17,
                             fontWeight: FontWeight.bold,
@@ -270,7 +278,7 @@ class BookingCard extends ConsumerWidget {
                       const SizedBox(width: 4),
                       Expanded(
                         child: Text(
-                          booking.turf?.location ?? 'Location',
+                          booking.turf?.location ?? booking.turfLocation ?? 'Venue Location',
                           style: GoogleFonts.poppins(fontSize: 11.5, color: AppTheme.textGrey),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -293,7 +301,9 @@ class BookingCard extends ConsumerWidget {
                             const Icon(Icons.calendar_today_outlined, size: 13, color: AppTheme.textGrey),
                             const SizedBox(width: 6),
                             Text(
-                              DateFormat('EEE, dd MMM yyyy').format(booking.bookingDate),
+                              booking.slotStartTime != null && booking.slotEndTime != null
+                                  ? '${DateFormat('EEE, dd MMM').format(booking.slotStartTime!.toLocal())} • ${DateFormat('hh:mm a').format(booking.slotStartTime!.toLocal())}'
+                                  : DateFormat('EEE, dd MMM yyyy').format(booking.bookingDate.toLocal()),
                               style: GoogleFonts.poppins(fontSize: 11.5, color: Colors.white70),
                             ),
                           ],

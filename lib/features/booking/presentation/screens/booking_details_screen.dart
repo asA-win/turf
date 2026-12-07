@@ -26,6 +26,7 @@ class BookingDetailsScreen extends ConsumerStatefulWidget {
 
 class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
   StreamSubscription<Map<String, dynamic>>? _bookingSub;
+  StreamSubscription<String>? _reconnectSub;
   String? _liveStatus;
 
   @override
@@ -33,7 +34,8 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       try {
-        _bookingSub = ref.read(realtimeServiceProvider).connectToChannel('booking_updates').listen((event) {
+        final realtime = ref.read(realtimeServiceProvider);
+        _bookingSub = realtime.connectToChannel('booking_updates').listen((event) {
           if (!mounted) return;
           ref.invalidate(fetchMyBookingsProvider);
           final bId = event['booking_id']?.toString() ?? event['id']?.toString();
@@ -44,6 +46,11 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
             });
           }
         });
+        _reconnectSub = realtime.onReconnected.listen((channel) {
+          if (mounted && channel == 'booking_updates') {
+            ref.invalidate(fetchMyBookingsProvider);
+          }
+        });
       } catch (_) {}
     });
   }
@@ -51,6 +58,7 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
   @override
   void dispose() {
     _bookingSub?.cancel();
+    _reconnectSub?.cancel();
     super.dispose();
   }
 
@@ -65,10 +73,10 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Resolve booking from param, or watch repository / demo sample
     Booking? resolvedBooking = widget.booking;
-    if (resolvedBooking == null) {
-      final myBookings = ref.watch(fetchMyBookingsProvider).valueOrNull ?? demoSampleBookings;
+    final bookingsAsync = resolvedBooking == null ? ref.watch(fetchMyBookingsProvider) : null;
+    if (resolvedBooking == null && bookingsAsync != null) {
+      final myBookings = bookingsAsync.valueOrNull ?? [];
       final matchId = int.tryParse(widget.bookingId);
       resolvedBooking = myBookings.cast<Booking?>().firstWhere(
             (b) => b?.id == matchId,
@@ -76,14 +84,45 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
           );
     }
 
-    final turfName = resolvedBooking?.turf?.name ?? 'Green Field Arena';
-    final location = resolvedBooking?.turf?.location ?? 'Indiranagar, Bengaluru';
-    final bookingDate = resolvedBooking?.bookingDate ?? DateTime.now();
-    final totalPrice = resolvedBooking?.totalPrice ?? 1500.0;
-    final status = _liveStatus ?? resolvedBooking?.status ?? 'confirmed';
-    final imageUrl = resolvedBooking?.turf?.imageUrl ??
-        'https://images.unsplash.com/photo-1529900241452-4467c6ebc4ae?auto=format&fit=crop&w=600&q=80';
-    final isCancelled = status.toLowerCase() == 'cancelled';
+    if (resolvedBooking == null) {
+      return Scaffold(
+        backgroundColor: AppTheme.backgroundBlack,
+        appBar: AppBar(
+          backgroundColor: const Color(0xFF0C140F),
+          title: Text('Booking Details', style: GoogleFonts.poppins(fontWeight: FontWeight.bold, fontSize: 18)),
+        ),
+        body: Center(
+          child: bookingsAsync?.isLoading == true
+              ? const CircularProgressIndicator(color: AppTheme.primaryGreen)
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.receipt_long_outlined, color: AppTheme.textGrey, size: 48),
+                    const SizedBox(height: 12),
+                    Text('Booking #${widget.bookingId} not found.', style: GoogleFonts.poppins(color: Colors.white)),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: () => ref.invalidate(fetchMyBookingsProvider),
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+        ),
+      );
+    }
+
+    final turfName = resolvedBooking.turf?.name ?? resolvedBooking.turfName ?? 'Turf #${resolvedBooking.turfId}';
+    final location = resolvedBooking.turf?.location ?? resolvedBooking.turfLocation ?? 'Venue Location';
+    final slotStart = resolvedBooking.slotStartTime ?? resolvedBooking.slot?.startTime;
+    final slotEnd = resolvedBooking.slotEndTime ?? resolvedBooking.slot?.endTime;
+    final bookingDate = (slotStart ?? resolvedBooking.bookingDate).toLocal();
+    final totalPrice = resolvedBooking.totalPrice;
+    final status = _liveStatus ?? resolvedBooking.status;
+    final imageUrl = resolvedBooking.turf?.imageUrl ?? resolvedBooking.turfImageUrl;
+    final isCancelled = status.toLowerCase() == 'cancelled' || status.toLowerCase() == 'declined';
+    final timeSlotLabel = (slotStart != null && slotEnd != null)
+        ? '${DateFormat('hh:mm a').format(slotStart.toLocal())} - ${DateFormat('hh:mm a').format(slotEnd.toLocal())}'
+        : DateFormat('hh:mm a').format(bookingDate);
 
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
@@ -135,7 +174,7 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          isCancelled ? 'CANCELLED' : 'CONFIRMED & RESERVED',
+                          isCancelled ? status.toUpperCase() : status.toUpperCase(),
                           style: GoogleFonts.poppins(
                             color: isCancelled ? AppTheme.errorRed : AppTheme.primaryGreen,
                             fontWeight: FontWeight.bold,
@@ -167,19 +206,27 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
                   children: [
                     ClipRRect(
                       borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-                      child: Image.network(
-                        imageUrl,
-                        height: 160,
-                        width: double.infinity,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Container(
-                          height: 140,
-                          color: const Color(0xFF152219),
-                          child: const Center(
-                            child: Icon(Icons.sports_soccer, size: 48, color: AppTheme.primaryGreen),
-                          ),
-                        ),
-                      ),
+                      child: imageUrl != null && imageUrl.isNotEmpty
+                          ? Image.network(
+                              imageUrl,
+                              height: 160,
+                              width: double.infinity,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                height: 140,
+                                color: const Color(0xFF152219),
+                                child: const Center(
+                                  child: Icon(Icons.sports_soccer, size: 48, color: AppTheme.primaryGreen),
+                                ),
+                              ),
+                            )
+                          : Container(
+                              height: 140,
+                              color: const Color(0xFF152219),
+                              child: const Center(
+                                child: Icon(Icons.sports_soccer, size: 48, color: AppTheme.primaryGreen),
+                              ),
+                            ),
                     ),
                     Padding(
                       padding: const EdgeInsets.all(18),
@@ -238,7 +285,7 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
               // 3. QR Entry Pass Banner
               if (!isCancelled)
                 GestureDetector(
-                  onTap: () => context.push('/qr-entry-pass'),
+                  onTap: () => context.push('/qr-entry-pass', extra: resolvedBooking),
                   child: Container(
                     padding: const EdgeInsets.all(16),
                     decoration: BoxDecoration(
@@ -309,12 +356,16 @@ class _BookingDetailsScreenState extends ConsumerState<BookingDetailsScreen> {
                     ),
                     const Divider(color: AppTheme.cardBorder, height: 24),
                     _item('Date', DateFormat('EEEE, dd MMMM yyyy').format(bookingDate)),
-                    _item('Time Slot', '07:00 PM - 08:30 PM'),
-                    _item('Duration', '1.5 Hours (90 mins)'),
-                    _item('Court / Pitch', 'Main Pitch A (Artificial Turf)'),
-                    _item('Sport Category', resolvedBooking?.turf?.sportTypes?.split(',').first.trim() ?? 'Football 5v5'),
-                    _item('Included Amenities', 'Floodlights, Changing Room, Filtered Water'),
-                    _item('Booking Type', resolvedBooking?.bookingType == 'join' ? 'Public / Open Join' : 'Full Pitch Booking'),
+                    _item('Time Slot', timeSlotLabel),
+                    _item('Duration', '${resolvedBooking.durationMinutes} mins'),
+                    _item('Players', '${resolvedBooking.playerCount} Players'),
+                    if (resolvedBooking.extras != null && resolvedBooking.extras!.isNotEmpty)
+                      _item('Extras', resolvedBooking.extras!),
+                    _item('Pass Code', resolvedBooking.passCode ?? 'BYS-${resolvedBooking.id.toString().padLeft(6, '0')}'),
+                    _item('Sport Category', resolvedBooking.turf?.sportTypes?.split(',').first.trim() ?? 'Sports'),
+                    _item('Booking Type', resolvedBooking.bookingType == 'join' ? 'Public / Open Join' : 'Full Pitch Booking'),
+                    if (resolvedBooking.checkedInAt != null)
+                      _item('Check-In', 'Checked in at ${DateFormat('hh:mm a').format(resolvedBooking.checkedInAt!.toLocal())}'),
                   ],
                 ),
               ),

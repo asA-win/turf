@@ -571,7 +571,7 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool('theme_dark'), isTrue); // unrelated pref preserved
       expect(container.read(walletProvider).balance, equals(0.0));
-      expect(container.read(walletProvider).coins, equals(50));
+      expect(container.read(walletProvider).coins, equals(0));
       expect(await LocalChatStorage.getMessages('dm_u1_u2'), isEmpty);
       expect(await LocalChatStorage.getConversations('user a'), isEmpty);
       expect(MatchRepository.instance.allMatches, isEmpty);

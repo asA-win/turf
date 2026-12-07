@@ -330,6 +330,9 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
               TextField(
                 controller: _emailController,
                 keyboardType: TextInputType.emailAddress,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableInteractiveSelection: true,
                 onChanged: _onEmailChanged,
                 decoration: InputDecoration(
                   hintText: 'Email Id',

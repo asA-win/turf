@@ -16,7 +16,7 @@ from app.core.security import (
     sqlite_tx_guard,
 )
 from app.core.websocket_manager import ws_manager
-from app.db.models import Slot, Turf
+from app.db.models import Slot, Turf, User
 from app.db.session import get_db
 from app.schemas.schemas import Slot as SlotSchema, SlotCreate
 
@@ -50,7 +50,14 @@ async def read_slots(
     if not turf:
         raise HTTPException(status_code=404, detail="Turf not found.")
 
-    if turf.status != "approved":
+    owner_active = True
+    if turf.owner_id is not None:
+        owner_status = (
+            await db.execute(select(User.owner_status).filter(User.id == turf.owner_id))
+        ).scalar_one_or_none()
+        owner_active = owner_status is not None and str(owner_status).strip().lower() == "approved"
+
+    if turf.status != "approved" or not owner_active:
         viewer = await resolve_user_from_claims(db, current_user) if current_user else None
         is_allowed = viewer is not None and (
             viewer.role == "admin"
@@ -118,7 +125,7 @@ async def read_slots(
     now = datetime.utcnow()
     cleared_expired = False
     for slot in slots:
-        if slot.locked_until and slot.locked_until < now:
+        if slot.locked_until and slot.locked_until <= now:
             slot.locked_until = None
             slot.locked_by = None
             cleared_expired = True
@@ -150,6 +157,12 @@ async def lock_slot(
         turf = (await db.execute(select(Turf).filter(Turf.id == slot.turf_id))).scalar_one_or_none()
         if not turf or turf.status != "approved":
             raise HTTPException(status_code=400, detail="Venue is not approved for booking.")
+        if turf.owner_id is not None:
+            owner_status = (
+                await db.execute(select(User.owner_status).filter(User.id == turf.owner_id))
+            ).scalar_one_or_none()
+            if owner_status is None or str(owner_status).strip().lower() != "approved":
+                raise HTTPException(status_code=400, detail="Venue is currently unavailable for booking.")
 
         if slot.is_booked or (slot.current_bookings or 0) >= (slot.capacity or 1):
             raise HTTPException(status_code=400, detail="Slot already booked")
@@ -173,6 +186,64 @@ async def lock_slot(
         "locked_until": slot.locked_until.isoformat() if slot.locked_until else None,
         "locked_by": slot.locked_by,
     })
+
+    return slot
+
+
+@router.post("/{slot_id}/unlock", response_model=SlotSchema)
+async def unlock_slot(
+    slot_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Release a temporary customer lock on a slot (expired, abandoned, or failed booking)."""
+    user = await require_db_user(db, current_user)
+    if slot_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid slot_id.")
+    is_sqlite = is_sqlite_session(db)
+    released = False
+
+    async with sqlite_tx_guard(db, "bookings"):
+        slot_stmt = select(Slot).filter(Slot.id == slot_id)
+        if not is_sqlite:
+            slot_stmt = slot_stmt.with_for_update()
+        slot = (await db.execute(slot_stmt)).scalar_one_or_none()
+        if not slot:
+            raise HTTPException(status_code=404, detail="Slot not found")
+
+        if slot.is_booked:
+            raise HTTPException(status_code=400, detail="Cannot unlock an already booked slot")
+
+        now = datetime.utcnow()
+        if slot.locked_until is None or slot.locked_until <= now:
+            if slot.locked_until is not None or slot.locked_by is not None:
+                slot.locked_until = None
+                slot.locked_by = None
+                await db.commit()
+                await db.refresh(slot)
+                released = True
+        else:
+            if slot.locked_until > now + timedelta(hours=1):
+                raise HTTPException(status_code=403, detail="Slot is blocked by venue management")
+            if slot.locked_by != user.id and user.role != "admin":
+                turf = (await db.execute(select(Turf).filter(Turf.id == slot.turf_id))).scalar_one_or_none()
+                if not turf or turf.owner_id != user.id:
+                    raise HTTPException(status_code=403, detail="Not authorized to unlock a slot held by another user")
+            slot.locked_until = None
+            slot.locked_by = None
+            await db.commit()
+            await db.refresh(slot)
+            released = True
+
+    if released:
+        await ws_manager.broadcast(f"slots_{slot.turf_id}", {
+            "type": "slot_released",
+            "slot_id": slot.id,
+            "turf_id": slot.turf_id,
+            "is_booked": slot.is_booked,
+            "current_bookings": slot.current_bookings,
+            "capacity": slot.capacity,
+        })
 
     return slot
 

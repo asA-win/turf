@@ -6,6 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -18,14 +19,53 @@ from app.core.security import (
     sqlite_tx_guard,
 )
 from app.core.websocket_manager import ws_manager
+from app.services.payment_orchestrator import process_booking_cancellation_and_refund
 from app.db.models import Booking, Slot, Turf, User
 from app.db.session import get_db
-from app.schemas.schemas import Booking as BookingSchema, BookingCreate
+from app.schemas.schemas import (
+    Booking as BookingSchema,
+    BookingCreate,
+    Slot as SlotSchema,
+    Turf as TurfSchema,
+)
 
 router = APIRouter()
 
 _VALID_BOOKING_TYPES = {"full", "join"}
 _VALID_RESPOND_ACTIONS = {"accept", "decline"}
+
+
+def _serialize_booking(
+    booking: Booking,
+    turf: Optional[Turf] = None,
+    slot: Optional[Slot] = None,
+) -> dict:
+    return {
+        "id": booking.id,
+        "user_id": booking.user_id,
+        "turf_id": booking.turf_id,
+        "slot_id": booking.slot_id,
+        "booking_type": booking.booking_type or "full",
+        "booking_date": booking.booking_date,
+        "total_price": booking.total_price,
+        "status": booking.status or "confirmed",
+        "duration_minutes": booking.duration_minutes or 60,
+        "player_count": booking.player_count or 1,
+        "extras": booking.extras,
+        "pass_code": booking.pass_code,
+        "checked_in_at": booking.checked_in_at,
+        "turf_name": turf.name if turf else None,
+        "turf_location": turf.location if turf else None,
+        "turf_image_url": turf.image_url if turf else None,
+        "slot_start_time": slot.start_time if slot else None,
+        "slot_end_time": slot.end_time if slot else None,
+        "turf": TurfSchema.model_validate(turf) if turf else None,
+        "slot": SlotSchema.model_validate(slot) if slot else None,
+    }
+
+
+def _generate_pass_code(booking_id: int) -> str:
+    return f"BYS-{booking_id:06d}-{uuid.uuid4().hex[:4].upper()}"
 
 
 class ManualWalkInBookingRequest(BaseModel):
@@ -39,6 +79,11 @@ class ManualWalkInBookingRequest(BaseModel):
     payment_mode: str = "Cash Collected"
 
 
+class CheckInRequest(BaseModel):
+    pass_code: Optional[str] = None
+    booking_id: Optional[int] = None
+
+
 @router.get("/my-bookings", response_model=List[BookingSchema])
 async def read_my_bookings(
     db: AsyncSession = Depends(get_db),
@@ -46,11 +91,14 @@ async def read_my_bookings(
 ):
     user = await require_db_user(db, current_user)
     result = await db.execute(
-        select(Booking)
+        select(Booking, Turf, Slot)
+        .outerjoin(Turf, Booking.turf_id == Turf.id)
+        .outerjoin(Slot, Booking.slot_id == Slot.id)
         .filter(Booking.user_id == user.id)
         .order_by(Booking.id.desc())
     )
-    return result.scalars().all()
+    rows = result.all()
+    return [_serialize_booking(b, t, s) for b, t, s in rows]
 
 
 @router.post("/", response_model=BookingSchema)
@@ -78,8 +126,18 @@ async def create_booking(
             raise HTTPException(status_code=404, detail="Turf not found.")
         if turf.status != "approved":
             raise HTTPException(status_code=400, detail="This turf is not approved for bookings.")
+        if turf.owner_id is not None:
+            owner_status = (
+                await db.execute(select(User.owner_status).filter(User.id == turf.owner_id))
+            ).scalar_one_or_none()
+            if owner_status is None or str(owner_status).strip().lower() != "approved":
+                raise HTTPException(status_code=400, detail="This turf is currently unavailable for bookings.")
         if not math.isfinite(turf.price_per_hour) or turf.price_per_hour <= 0:
             raise HTTPException(status_code=400, detail="Venue pricing is invalid.")
+        raise HTTPException(
+            status_code=402,
+            detail="Direct booking confirmation without verified payment is disabled. Use POST /api/v1/payments/bookings/initiate.",
+        )
 
         slot_stmt = select(Slot).filter(Slot.id == booking.slot_id)
         if not is_sqlite:
@@ -138,13 +196,27 @@ async def create_booking(
                 raise HTTPException(status_code=400, detail="You have already booked this slot.")
             price = float(turf.price_per_hour) / slot_capacity
 
+        duration_minutes = int(booking.duration_minutes or 60)
+        if duration_minutes < 30 or duration_minutes > 480:
+            await db.rollback()
+            raise HTTPException(status_code=400, detail="duration_minutes must be between 30 and 480.")
+        player_count = int(booking.player_count or 1)
+        if player_count < 1 or player_count > 100:
+            await db.rollback()
+            raise HTTPException(status_code=400, detail="player_count must be between 1 and 100.")
+        clean_extras = (booking.extras or "").strip() or None
+
         new_booking = Booking(
             user_id=user.id,
             turf_id=booking.turf_id,
             slot_id=booking.slot_id,
+            booking_date=slot.start_time or now,
             total_price=price,
             status="confirmed",
             booking_type=booking_type,
+            duration_minutes=duration_minutes,
+            player_count=player_count,
+            extras=clean_extras,
         )
 
         if booking_type == "full":
@@ -158,8 +230,13 @@ async def create_booking(
                 slot.is_booked = True
                 slot.locked_until = None
                 slot.locked_by = None
+            elif slot.locked_by == user.id:
+                slot.locked_until = None
+                slot.locked_by = None
 
         db.add(new_booking)
+        await db.flush()
+        new_booking.pass_code = _generate_pass_code(new_booking.id)
         await db.commit()
         await db.refresh(new_booking)
         await db.refresh(slot)
@@ -234,7 +311,7 @@ async def create_booking(
     except Exception as e:
         print(f"Notification error: {e}")
 
-    return new_booking
+    return _serialize_booking(new_booking, turf, slot)
 
 
 @router.get("/requests")
@@ -274,6 +351,7 @@ async def get_booking_requests(
         slot_str = "Evening Slot"
         if slot and slot.start_time and slot.end_time:
             slot_str = f"{slot.start_time.strftime('%I:%M %p')} - {slot.end_time.strftime('%I:%M %p')}"
+        booking_dt = slot.start_time if (slot and slot.start_time) else booking.booking_date
         requests.append({
             "id": booking.id,
             "name": (b_user.full_name or b_user.email) if b_user else "Player",
@@ -282,13 +360,141 @@ async def get_booking_requests(
             "turf_id": booking.turf_id,
             "slot_id": booking.slot_id,
             "slot": slot_str,
+            "slot_start_time": slot.start_time.isoformat() if slot and slot.start_time else None,
+            "slot_end_time": slot.end_time.isoformat() if slot and slot.end_time else None,
+            "date": booking_dt.strftime("%Y-%m-%d") if booking_dt else None,
             "sport": "Football",
             "price": f"₹{int(booking.total_price)}",
-            "players": f"{slot.capacity if slot else 10} Players",
+            "amount": booking.total_price,
+            "players": f"{booking.player_count or (slot.capacity if slot else 10)} Players",
+            "player_count": booking.player_count or 1,
+            "duration_minutes": booking.duration_minutes or 60,
+            "extras": booking.extras,
             "status": booking.status or "confirmed",
             "booking_type": booking.booking_type or "full",
+            "pass_code": booking.pass_code,
+            "is_checked_in": booking.checked_in_at is not None,
+            "checked_in_at": booking.checked_in_at.isoformat() if booking.checked_in_at else None,
         })
     return requests
+
+
+async def _perform_check_in(
+    db: AsyncSession,
+    actor: User,
+    booking_id: Optional[int] = None,
+    pass_code: Optional[str] = None,
+) -> dict:
+    clean_code = (pass_code or "").strip()
+    if booking_id is not None and booking_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid booking_id.")
+    if booking_id is None and not clean_code:
+        raise HTTPException(status_code=400, detail="Either booking_id or pass_code is required.")
+
+    is_sqlite = is_sqlite_session(db)
+    async with sqlite_tx_guard(db, "bookings"):
+        if booking_id is not None:
+            stmt = select(Booking).filter(Booking.id == booking_id)
+        else:
+            stmt = select(Booking).filter(Booking.pass_code == clean_code.upper())
+            if not clean_code.upper().startswith("BYS-"):
+                # Allow numeric booking ID or BYS000123 format fallback
+                digits = re.sub(r"[^0-9]", "", clean_code)
+                if digits and clean_code.upper().startswith("BYS"):
+                    stmt = select(Booking).filter(Booking.id == int(digits))
+                elif clean_code.isdigit():
+                    stmt = select(Booking).filter(Booking.id == int(clean_code))
+
+        if not is_sqlite:
+            stmt = stmt.with_for_update()
+        booking = (await db.execute(stmt)).scalar_one_or_none()
+        if not booking:
+            raise HTTPException(status_code=404, detail="Booking not found for this pass.")
+
+        turf = (await db.execute(select(Turf).filter(Turf.id == booking.turf_id))).scalar_one_or_none()
+        if actor.role != "admin" and (not turf or turf.owner_id != actor.id):
+            raise HTTPException(status_code=403, detail="Not authorized to check in bookings for this turf.")
+
+        status_lower = (booking.status or "").strip().lower()
+        if status_lower != "confirmed":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot check in a booking with status '{booking.status}'.",
+            )
+
+        if booking.checked_in_at is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Booking is already checked in.",
+            )
+
+        now = datetime.utcnow()
+        booking.checked_in_at = now
+        booking.checked_in_by = actor.id
+        await db.commit()
+        await db.refresh(booking)
+
+        slot = (await db.execute(select(Slot).filter(Slot.id == booking.slot_id))).scalar_one_or_none()
+        b_user = (await db.execute(select(User).filter(User.id == booking.user_id))).scalar_one_or_none()
+
+    slot_str = (
+        f"{slot.start_time.strftime('%I:%M %p')} - {slot.end_time.strftime('%I:%M %p')}"
+        if slot and slot.start_time and slot.end_time
+        else "Confirmed Slot"
+    )
+    booking_dt = slot.start_time if (slot and slot.start_time) else booking.booking_date
+
+    await ws_manager.broadcast_booking_update(
+        {
+            "type": "booking_checked_in",
+            "booking_id": booking.id,
+            "turf_id": booking.turf_id,
+            "checked_in_at": booking.checked_in_at.isoformat(),
+        },
+        target_user_ids=[booking.user_id],
+        owner_id=turf.owner_id if turf else None,
+        turf_id=booking.turf_id,
+    )
+
+    return {
+        "success": True,
+        "message": "Player checked in successfully.",
+        "booking_id": booking.id,
+        "pass_code": booking.pass_code,
+        "checked_in_at": booking.checked_in_at.isoformat(),
+        "customer_name": (b_user.full_name or b_user.email) if b_user else "Player",
+        "turf_id": booking.turf_id,
+        "turf_name": turf.name if turf else "Turf Arena",
+        "slot": slot_str,
+        "date": booking_dt.strftime("%Y-%m-%d") if booking_dt else None,
+        "player_count": booking.player_count or 1,
+        "duration_minutes": booking.duration_minutes or 60,
+        "extras": booking.extras,
+        "total_price": booking.total_price,
+        "status": booking.status,
+    }
+
+
+@router.post("/check-in")
+async def check_in_by_pass(
+    req: CheckInRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Verify and check in a booking by pass_code or booking_id (owner/admin only)."""
+    actor = require_owner_or_admin(await require_db_user(db, current_user))
+    return await _perform_check_in(db, actor, booking_id=req.booking_id, pass_code=req.pass_code)
+
+
+@router.post("/{booking_id}/check-in")
+async def check_in_booking_by_id(
+    booking_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Verify and check in a booking by ID (owner/admin only)."""
+    actor = require_owner_or_admin(await require_db_user(db, current_user))
+    return await _perform_check_in(db, actor, booking_id=booking_id)
 
 
 class RespondBookingRequest(BaseModel):
@@ -440,39 +646,71 @@ async def create_manual_walkin_booking(
             await db.flush()
 
         now = datetime.utcnow()
-        slot_stmt = select(Slot).filter(
-            Slot.turf_id == req.turf_id,
-            Slot.is_booked == False,
-            (Slot.locked_until == None) | (Slot.locked_until <= now),
+        target_date = now.date()
+        if req.date is not None and req.date.strip():
+            try:
+                target_date = datetime.strptime(req.date.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid date format. Expected YYYY-MM-DD.")
+
+        day_slots_stmt = (
+            select(Slot)
+            .filter(
+                Slot.turf_id == req.turf_id,
+                func.date(Slot.start_time) == target_date,
+            )
+            .order_by(Slot.start_time)
         )
         if not is_sqlite:
-            slot_stmt = slot_stmt.with_for_update()
-        available_slot = (await db.execute(slot_stmt)).scalars().first()
-        if not available_slot:
-            available_slot = Slot(
-                turf_id=req.turf_id,
-                start_time=now,
-                end_time=now + timedelta(hours=1),
-                is_booked=True,
-                capacity=10,
-                current_bookings=10,
+            day_slots_stmt = day_slots_stmt.with_for_update()
+        day_slots = list((await db.execute(day_slots_stmt)).scalars().all())
+
+        # Match requested slot_time against real slots for that date
+        normalized_req_time = re.sub(r"\s+", " ", clean_slot_time).upper()
+        matched_slot = None
+        for s in day_slots:
+            if not s.start_time or not s.end_time:
+                continue
+            label_12h = f"{s.start_time.strftime('%I:%M %p')} - {s.end_time.strftime('%I:%M %p')}".upper()
+            label_12h_no_pad = f"{s.start_time.strftime('%I:%M %p').lstrip('0')} - {s.end_time.strftime('%I:%M %p').lstrip('0')}".upper()
+            start_12h = s.start_time.strftime("%I:%M %p").upper()
+            start_24h = s.start_time.strftime("%H:%M")
+            if normalized_req_time in (label_12h, label_12h_no_pad, start_12h, start_24h):
+                matched_slot = s
+                break
+
+        if not matched_slot:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No slot matching '{clean_slot_time}' found for {target_date.isoformat()}.",
             )
-            db.add(available_slot)
-            await db.flush()
-        else:
-            available_slot.is_booked = True
-            available_slot.current_bookings = available_slot.capacity
+        if matched_slot.is_booked or (matched_slot.current_bookings or 0) > 0:
+            raise HTTPException(status_code=400, detail="Selected slot is already booked.")
+        if matched_slot.locked_until and matched_slot.locked_until > now:
+            raise HTTPException(status_code=400, detail="Selected slot is currently locked or blocked.")
+
+        matched_slot.is_booked = True
+        matched_slot.current_bookings = matched_slot.capacity or 1
+        available_slot = matched_slot
 
         new_booking = Booking(
             user_id=customer.id,
             turf_id=req.turf_id,
             slot_id=available_slot.id,
             total_price=float(req.amount),
+            base_amount=float(req.amount),
+            commission_rate=0,
+            commission_amount=0,
+            owner_share_amount=float(req.amount),
+            payment_status="walk_in_paid",
+            payment_method=(req.payment_mode or "cash").strip(),
             status="confirmed",
             booking_type="walk_in",
-            booking_date=now,
+            booking_date=available_slot.start_time or now,
         )
         db.add(new_booking)
+        await db.flush()
+        new_booking.pass_code = _generate_pass_code(new_booking.id)
         await db.commit()
         await db.refresh(new_booking)
 
@@ -531,6 +769,7 @@ async def create_manual_walkin_booking(
 @router.post("/{booking_id}/cancel")
 async def cancel_booking(
     booking_id: int,
+    reason: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
@@ -538,81 +777,30 @@ async def cancel_booking(
     if booking_id <= 0:
         raise HTTPException(status_code=400, detail="Invalid booking_id.")
 
-    is_sqlite = is_sqlite_session(db)
-    slot = None
-    turf_owner_id = None
+    booking = (await db.execute(select(Booking).filter(Booking.id == booking_id))).scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
 
-    async with sqlite_tx_guard(db, "bookings"):
-        booking_stmt = select(Booking).filter(Booking.id == booking_id)
-        if not is_sqlite:
-            booking_stmt = booking_stmt.with_for_update()
-        booking = (await db.execute(booking_stmt)).scalar_one_or_none()
-        if not booking:
-            raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.user_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized to cancel this booking")
 
-        if booking.user_id != user.id and user.role != "admin":
-            raise HTTPException(status_code=403, detail="Not authorized to cancel this booking")
+    current_status = (booking.status or "").strip().lower()
+    if current_status == "cancelled":
+        return {"message": "Booking already cancelled", "booking_id": booking.id, "refund_status": booking.refund_status}
+    if current_status in ("declined", "completed"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot cancel a booking that is already {current_status}.",
+        )
 
-        turf = (await db.execute(select(Turf).filter(Turf.id == booking.turf_id))).scalar_one_or_none()
-        turf_owner_id = turf.owner_id if turf else None
-
-        current_status = (booking.status or "").strip().lower()
-        if current_status == "cancelled":
-            return {"message": "Booking already cancelled"}
-        if current_status in ("declined", "completed"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Cannot cancel a booking that is already {current_status}.",
-            )
-
-        booking.status = "cancelled"
-
-        slot_stmt = select(Slot).filter(Slot.id == booking.slot_id)
-        if not is_sqlite:
-            slot_stmt = slot_stmt.with_for_update()
-        slot = (await db.execute(slot_stmt)).scalar_one_or_none()
-        if slot:
-            if booking.booking_type in ("full", "walk_in"):
-                slot.is_booked = False
-                slot.current_bookings = 0
-            else:
-                slot.current_bookings = max(0, int(slot.current_bookings or 0) - 1)
-                slot.is_booked = False
-
-        await db.commit()
-
-    await ws_manager.broadcast(f"slots_{booking.turf_id}", {
-        "type": "slot_released",
-        "slot_id": booking.slot_id,
-        "turf_id": booking.turf_id,
-        "is_booked": slot.is_booked if slot else False,
-        "current_bookings": slot.current_bookings if slot else 0,
-        "capacity": slot.capacity if slot else 1,
-    })
-
-    await ws_manager.broadcast_booking_update(
-        {
-            "type": "booking_cancelled",
-            "booking_id": booking_id,
-            "turf_id": booking.turf_id,
-            "slot_id": booking.slot_id,
-        },
-        target_user_ids=[booking.user_id],
-        owner_id=turf_owner_id,
-        turf_id=booking.turf_id,
+    result = await process_booking_cancellation_and_refund(
+        db,
+        booking=booking,
+        actor_user_id=user.id,
+        reason=reason,
+        force_full_refund=(user.role == "admin"),
     )
-    await ws_manager.broadcast_booking_request_for_turf(
-        booking.turf_id,
-        turf_owner_id,
-        {
-            "type": "booking_cancelled",
-            "booking_id": booking_id,
-            "turf_id": booking.turf_id,
-        },
-    )
-    await ws_manager.broadcast(f"user_{booking.user_id}", {
-        "type": "booking_cancelled",
-        "booking_id": booking_id,
-    })
-
-    return {"message": "Booking cancelled successfully"}
+    return {
+        "message": "Booking cancelled successfully",
+        **result,
+    }

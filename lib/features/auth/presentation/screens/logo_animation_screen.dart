@@ -1,19 +1,26 @@
+import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:turf_app/core/services/session_manager.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_navigation.dart';
+import 'package:turf_app/features/auth/presentation/controllers/auth_providers.dart';
+import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 
-class LogoAnimationScreen extends StatefulWidget {
+class LogoAnimationScreen extends ConsumerStatefulWidget {
   const LogoAnimationScreen({super.key});
 
   @override
-  State<LogoAnimationScreen> createState() => _LogoAnimationScreenState();
+  ConsumerState<LogoAnimationScreen> createState() => _LogoAnimationScreenState();
 }
 
-class _LogoAnimationScreenState extends State<LogoAnimationScreen>
+class _LogoAnimationScreenState extends ConsumerState<LogoAnimationScreen>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
   late Animation<double> _progressAnimation;
+  bool _navigated = false;
 
   @override
   void initState() {
@@ -27,10 +34,42 @@ class _LogoAnimationScreenState extends State<LogoAnimationScreen>
     );
 
     _controller.forward().then((_) {
-      if (mounted) {
+      _resolveNextRoute();
+    });
+  }
+
+  Future<void> _resolveNextRoute() async {
+    if (_navigated || !mounted) return;
+    _navigated = true;
+
+    await SessionManager.loadSession();
+    firebase_auth.User? fbUser;
+    try {
+      fbUser = ref.read(authStateChangesProvider).valueOrNull;
+    } catch (_) {}
+
+    if (!mounted) return;
+    final hasSession = SessionManager.hasActiveSession || fbUser != null;
+    if (!hasSession) {
+      context.go('/login');
+      return;
+    }
+
+    try {
+      final profile = await ref.read(fetchUserProfileProvider.future);
+      if (!mounted) return;
+      if (profile != null) {
+        context.go(destinationRouteForProfile(profile));
+      } else {
         context.go('/login');
       }
-    });
+    } on ProfileSyncException {
+      if (!mounted) return;
+      context.go('/home');
+    } catch (_) {
+      if (!mounted) return;
+      context.go('/home');
+    }
   }
 
   @override
@@ -44,9 +83,7 @@ class _LogoAnimationScreenState extends State<LogoAnimationScreen>
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
       body: GestureDetector(
-        onTap: () {
-          if (mounted) context.go('/login');
-        },
+        onTap: _resolveNextRoute,
         child: SafeArea(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24.0),

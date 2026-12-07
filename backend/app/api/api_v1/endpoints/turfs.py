@@ -86,25 +86,32 @@ async def read_turf_stats(
 ):
     user = _require_owner_or_admin(await get_db_user_from_token(current_user, db))
 
-    # Get all turfs owned by this user
-    turfs_result = await db.execute(select(Turf).filter(Turf.owner_id == user.id))
+    # Get owned turfs (or all turfs for admin)
+    turf_query = select(Turf) if user.role == "admin" else select(Turf).filter(Turf.owner_id == user.id)
+    turfs_result = await db.execute(turf_query)
     turfs = turfs_result.scalars().all()
     turf_ids = [t.id for t in turfs]
 
     if not turf_ids:
         return {"total_revenue": 0, "total_bookings": 0, "active_turfs": 0}
 
-    # Get total bookings
-    bookings_result = await db.execute(select(Booking).filter(Booking.turf_id.in_(turf_ids)))
+    # Get non-cancelled, non-declined bookings
+    bookings_result = await db.execute(
+        select(Booking).filter(
+            Booking.turf_id.in_(turf_ids),
+            func.lower(Booking.status).notin_(("cancelled", "declined")),
+        )
+    )
     bookings = bookings_result.scalars().all()
     
     total_revenue = sum(b.total_price for b in bookings)
     total_bookings = len(bookings)
+    active_turfs = sum(1 for t in turfs if (t.status or "").lower() == "approved")
 
     return {
         "total_revenue": total_revenue,
         "total_bookings": total_bookings,
-        "active_turfs": len(turf_ids)
+        "active_turfs": active_turfs,
     }
 
 @router.get("/", response_model=List[TurfSchema])
@@ -151,7 +158,10 @@ async def read_turfs(
                 status_code=http_status.HTTP_403_FORBIDDEN,
                 detail="Only administrators or the owning approved turf partner can query non-approved venues.",
             )
-        query = query.filter(func.lower(Turf.status) == "approved")
+        query = query.outerjoin(UserModel, Turf.owner_id == UserModel.id).filter(
+            func.lower(Turf.status) == "approved",
+            (Turf.owner_id.is_(None)) | (func.lower(UserModel.owner_status) == "approved"),
+        )
         if owner_id is not None:
             query = query.filter(Turf.owner_id == owner_id)
 
@@ -279,8 +289,14 @@ async def read_turf(
         and turf.owner_id == viewer.id
     )
     is_approved_turf = (turf.status or "").lower() == "approved"
+    owner_active = True
+    if turf.owner_id is not None:
+        owner_row = (
+            await db.execute(select(UserModel.owner_status).filter(UserModel.id == turf.owner_id))
+        ).scalar_one_or_none()
+        owner_active = owner_row is not None and str(owner_row).strip().lower() == "approved"
 
-    if not is_approved_turf and not (is_admin or is_approved_owning_owner):
+    if (not is_approved_turf or not owner_active) and not (is_admin or is_approved_owning_owner):
         raise HTTPException(status_code=404, detail="Turf not found")
 
     rating_info = await get_turf_rating_info(db, turf.id)

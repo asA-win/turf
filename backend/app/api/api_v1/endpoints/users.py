@@ -1,12 +1,42 @@
-import math
+import asyncio
+from decimal import Decimal, ROUND_HALF_UP
 import re
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy import delete, func, update
 from typing import List, Optional
 
+import firebase_admin
+from firebase_admin import auth as firebase_auth
+
 from app.db.session import get_db
-from app.db.models import User, FCMToken, Wallet, WalletTransaction, Referral
+from app.db.models import (
+    AdminAuditLog,
+    Booking,
+    CommunityPost,
+    DirectMessage,
+    FCMToken,
+    Favorite,
+    Match,
+    MatchParticipant,
+    OTPCode,
+    ParkingReservation,
+    Referral,
+    Review,
+    Slot,
+    StockHolding,
+    Team,
+    TeamMember,
+    Tournament,
+    TournamentRegistration,
+    Turf,
+    User,
+    Wallet,
+    WalletTransaction,
+)
 from app.schemas.schemas import (
     User as UserSchema, UserCreate, UserUpdate, FCMTokenCreate, FCMToken as FCMTokenSchema,
     UserUpdateRole, WalletResponse, WalletTransactionResponse, ReferralResponse
@@ -14,6 +44,8 @@ from app.schemas.schemas import (
 from app.core.security import (
     get_current_user,
     get_verified_firebase_user,
+    normalize_phone_e164,
+    phone_lookup_candidates,
     resolve_user_from_claims,
 )
 from app.core.websocket_manager import ws_manager
@@ -43,7 +75,16 @@ async def check_availability(
             return {"available": False, "field": "email", "message": "Email is already registered"}
     if phone:
         phone_clean = phone.strip()
-        query = await db.execute(select(User).filter(User.phone == phone_clean))
+        try:
+            phone_candidates = phone_lookup_candidates(phone_clean)
+        except ValueError:
+            phone_candidates = [phone_clean, phone_clean.replace(" ", "")]
+        query = await db.execute(
+            select(User).filter(
+                User.phone.in_(phone_candidates)
+                | func.replace(User.phone, " ", "").in_(phone_candidates)
+            )
+        )
         if query.scalar_one_or_none():
             return {"available": False, "field": "phone", "message": "Phone number is already registered"}
     return {"available": True, "message": "Available"}
@@ -162,26 +203,66 @@ async def register_fcm_token(
     current_user: dict = Depends(get_current_user)
 ):
     db_user = await resolve_user_from_claims(db, current_user)
-    
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found")
-        
-    # Check if token already exists for this user
+
+    clean_token = (fcm_data.token or "").strip()
+    if len(clean_token) < 10 or any(ch.isspace() for ch in clean_token):
+        raise HTTPException(status_code=400, detail="Invalid FCM registration token")
+
+    # Look up globally by unique token so shared devices rebind safely without IntegrityError
     token_result = await db.execute(
-        select(FCMToken).filter(FCMToken.user_id == db_user.id, FCMToken.token == fcm_data.token)
+        select(FCMToken).filter(FCMToken.token == clean_token)
     )
     existing_token = token_result.scalar_one_or_none()
-    
+
     if existing_token:
+        if existing_token.user_id != db_user.id:
+            existing_token.user_id = db_user.id
+            db.add(existing_token)
+            await db.commit()
+            await db.refresh(existing_token)
         return existing_token
-        
-    # Optional: If token exists for ANOTHER user, we might want to delete it or update it.
-    # For now, just create a new record.
-    new_token = FCMToken(user_id=db_user.id, token=fcm_data.token)
+
+    new_token = FCMToken(user_id=db_user.id, token=clean_token)
     db.add(new_token)
+    try:
+        await db.commit()
+        await db.refresh(new_token)
+        return new_token
+    except IntegrityError:
+        await db.rollback()
+        retry_res = await db.execute(
+            select(FCMToken).filter(FCMToken.token == clean_token)
+        )
+        raced_token = retry_res.scalar_one_or_none()
+        if raced_token is None:
+            raise HTTPException(status_code=500, detail="Failed to register FCM token")
+        if raced_token.user_id != db_user.id:
+            raced_token.user_id = db_user.id
+            db.add(raced_token)
+            await db.commit()
+            await db.refresh(raced_token)
+        return raced_token
+
+
+@router.delete("/fcm-token")
+async def unregister_fcm_token(
+    token: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Remove an FCM token (or all tokens for the current user) on logout."""
+    db_user = await resolve_user_from_claims(db, current_user)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    stmt = delete(FCMToken).where(FCMToken.user_id == db_user.id)
+    if token is not None and token.strip():
+        stmt = stmt.where(FCMToken.token == token.strip())
+    await db.execute(stmt)
     await db.commit()
-    await db.refresh(new_token)
-    return new_token
+    return {"success": True}
 
 @router.get("/me", response_model=UserSchema)
 async def read_user_me(
@@ -266,7 +347,7 @@ async def create_user(
     db.add(new_user)
     await db.flush()
 
-    wallet = Wallet(user_id=new_user.id, balance=500.0, coins=100)
+    wallet = Wallet(user_id=new_user.id, balance=0, coins=0)
     db.add(wallet)
 
     await db.commit()
@@ -297,17 +378,31 @@ async def update_user_me(
     update_data = user_in.model_dump(exclude_unset=True)
     if "email" in update_data and update_data["email"] is not None:
         new_email = update_data["email"].strip().lower()
+        if not new_email or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", new_email):
+            raise HTTPException(status_code=400, detail="Please enter a valid email address.")
         existing = await db.execute(select(User).filter(User.email == new_email, User.id != user.id))
         if existing.scalar_one_or_none():
             raise HTTPException(status_code=409, detail="Email is already in use.")
         update_data["email"] = new_email
     if "phone" in update_data and update_data["phone"] is not None:
-        new_phone = update_data["phone"].strip()
-        if new_phone:
-            existing_phone = await db.execute(select(User).filter(User.phone == new_phone, User.id != user.id))
+        raw_phone = update_data["phone"].strip()
+        if raw_phone:
+            try:
+                new_phone = normalize_phone_e164(raw_phone)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            phone_candidates = phone_lookup_candidates(new_phone)
+            existing_phone = await db.execute(
+                select(User).filter(
+                    (User.phone.in_(phone_candidates) | func.replace(User.phone, " ", "").in_(phone_candidates)),
+                    User.id != user.id,
+                )
+            )
             if existing_phone.scalar_one_or_none():
                 raise HTTPException(status_code=409, detail="Phone number is already in use.")
-        update_data["phone"] = new_phone or None
+            update_data["phone"] = new_phone
+        else:
+            update_data["phone"] = None
 
     for key, value in update_data.items():
         setattr(user, key, value)
@@ -334,14 +429,159 @@ async def delete_user_me(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    """Delete current authenticated user account."""
+    """Delete current authenticated user account while safely cleaning dependencies and retaining operational records."""
     user = await resolve_user_from_claims(db, current_user)
-    
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-        
+
+    now = datetime.utcnow()
+
+    # 1. Operational retention guard: block deletion while user has active upcoming confirmed bookings
+    upcoming_booking_res = await db.execute(
+        select(Booking.id)
+        .join(Slot, Booking.slot_id == Slot.id)
+        .filter(
+            Booking.user_id == user.id,
+            Booking.status == "confirmed",
+            Slot.start_time > now,
+        )
+        .limit(1)
+    )
+    if upcoming_booking_res.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete account with active upcoming bookings. Please cancel them first.",
+        )
+
+    # Guard for turf owners with active upcoming bookings at their owned venues
+    owned_upcoming_res = await db.execute(
+        select(Booking.id)
+        .join(Turf, Booking.turf_id == Turf.id)
+        .join(Slot, Booking.slot_id == Slot.id)
+        .filter(
+            Turf.owner_id == user.id,
+            Booking.status == "confirmed",
+            Slot.start_time > now,
+        )
+        .limit(1)
+    )
+    if owned_upcoming_res.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete owner account while your venues have active upcoming bookings.",
+        )
+
+    user_id = user.id
+    firebase_uid = user.firebase_uid
+    user_email = user.email
+    user_phone = user.phone
+
+    # 2. Delete user-specific ephemeral/personal records & non-nullable join rows
+    await db.execute(delete(FCMToken).where(FCMToken.user_id == user_id))
+    await db.execute(delete(Favorite).where(Favorite.user_id == user_id))
+    await db.execute(delete(Review).where(Review.user_id == user_id))
+    await db.execute(delete(StockHolding).where(StockHolding.user_id == user_id))
+    await db.execute(delete(TeamMember).where(TeamMember.user_id == user_id))
+    await db.execute(
+        update(TeamMember).where(TeamMember.invited_by == user_id).values(invited_by=None)
+    )
+
+    identifiers = [val for val in (user_email, user_phone) if val]
+    if identifiers:
+        await db.execute(delete(OTPCode).where(OTPCode.identifier.in_(identifiers)))
+
+    # Decrement participant counts for non-completed matches before removing MatchParticipant rows
+    mp_res = await db.execute(
+        select(MatchParticipant.match_id).filter(MatchParticipant.user_id == user_id)
+    )
+    joined_match_ids = [row[0] for row in mp_res.all()]
+    if joined_match_ids:
+        matches_res = await db.execute(
+            select(Match).filter(Match.id.in_(joined_match_ids))
+        )
+        for match_obj in matches_res.scalars().all():
+            if (match_obj.status or "").lower() != "completed":
+                match_obj.current_players_count = max(
+                    0, int(match_obj.current_players_count or 0) - 1
+                )
+                db.add(match_obj)
+    await db.execute(delete(MatchParticipant).where(MatchParticipant.user_id == user_id))
+
+    # Release any temporary slot locks held by this user
+    await db.execute(
+        update(Slot)
+        .where(Slot.locked_by == user_id)
+        .values(locked_by=None, locked_until=None)
+    )
+
+    # 3. Retain operational, audit, and financial history safely without dangling/broken FKs
+    await db.execute(
+        update(Turf)
+        .where(Turf.owner_id == user_id, Turf.status == "approved")
+        .values(owner_id=None, status="suspended", rejection_reason="Owner account deleted")
+    )
+    await db.execute(
+        update(Turf)
+        .where(Turf.owner_id == user_id)
+        .values(owner_id=None)
+    )
+    await db.execute(update(Booking).where(Booking.user_id == user_id).values(user_id=None))
+    await db.execute(update(Wallet).where(Wallet.user_id == user_id).values(user_id=None))
+    await db.execute(update(WalletTransaction).where(WalletTransaction.user_id == user_id).values(user_id=None))
+    await db.execute(update(AdminAuditLog).where(AdminAuditLog.admin_id == user_id).values(admin_id=None))
+    await db.execute(update(Tournament).where(Tournament.creator_id == user_id).values(creator_id=None))
+    await db.execute(
+        update(TournamentRegistration)
+        .where(TournamentRegistration.user_id == user_id)
+        .values(
+            user_id=None,
+            contact_phone="Deleted",
+            contact_email=None,
+            emergency_contact=None,
+        )
+    )
+    await db.execute(update(Team).where(Team.captain_id == user_id).values(captain_id=None))
+    await db.execute(update(Match).where(Match.creator_id == user_id).values(creator_id=None))
+    await db.execute(update(CommunityPost).where(CommunityPost.user_id == user_id).values(user_id=None))
+    await db.execute(
+        update(ParkingReservation)
+        .where(ParkingReservation.user_id == user_id, ParkingReservation.status == "reserved")
+        .values(status="cancelled", user_id=None)
+    )
+    await db.execute(
+        update(ParkingReservation)
+        .where(ParkingReservation.user_id == user_id)
+        .values(user_id=None)
+    )
+    await db.execute(update(Referral).where(Referral.referrer_id == user_id).values(referrer_id=None))
+    await db.execute(
+        update(DirectMessage)
+        .where(DirectMessage.sender_id == user_id)
+        .values(sender_id=None, sender_name="Deleted User")
+    )
+    await db.execute(
+        update(DirectMessage)
+        .where(DirectMessage.recipient_id == user_id)
+        .values(recipient_id=None)
+    )
+
     await db.delete(user)
     await db.commit()
+
+    await ws_manager.disconnect_user(user_id, code=1008, reason="Account deleted")
+
+    if (
+        firebase_uid
+        and not firebase_uid.startswith(("usr_", "own_", "admin_", "demo-"))
+        and firebase_admin._apps
+    ):
+        try:
+            await asyncio.to_thread(firebase_auth.delete_user, firebase_uid)
+        except firebase_auth.UserNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning(f"Failed to delete Firebase Auth record for user_id={user_id}: {type(exc).__name__}")
+
     return {"success": True, "message": "Account deleted successfully"}
 
 @router.get("/wallet", response_model=WalletResponse)
@@ -357,7 +597,7 @@ async def get_user_wallet(
     result = await db.execute(select(Wallet).filter(Wallet.user_id == user.id))
     wallet = result.scalar_one_or_none()
     if not wallet:
-        wallet = Wallet(user_id=user.id, balance=500.0, coins=120)
+        wallet = Wallet(user_id=user.id, balance=0, coins=0)
         db.add(wallet)
         await db.commit()
         await db.refresh(wallet)
@@ -383,7 +623,11 @@ async def add_wallet_money(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Direct wallet top-up is disabled until verified payment gateway checkout is active; administrator authorization is required.",
         )
-    if not math.isfinite(amount) or amount <= 0 or amount > 100000:
+    try:
+        dec_amount = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid amount.")
+    if not dec_amount.is_finite() or dec_amount <= Decimal("0") or dec_amount > Decimal("100000"):
         raise HTTPException(
             status_code=400,
             detail="Amount must be between 0 and 100000.",
@@ -398,18 +642,26 @@ async def add_wallet_money(
     result = await db.execute(select(Wallet).filter(Wallet.user_id == recipient_id))
     wallet = result.scalar_one_or_none()
     if not wallet:
-        wallet = Wallet(user_id=recipient_id, balance=500.0 + amount, coins=120)
+        wallet = Wallet(user_id=recipient_id, balance=dec_amount, coins=0)
         db.add(wallet)
+        new_balance = dec_amount
     else:
-        wallet.balance += amount
+        current_bal = Decimal(str(wallet.balance or 0))
+        new_balance = (current_bal + dec_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        wallet.balance = new_balance
         db.add(wallet)
 
     tx_title = (reason or "").strip() or "Admin Wallet Credit"
     transaction = WalletTransaction(
         user_id=recipient_id,
         title=tx_title,
-        amount=amount,
+        amount=dec_amount,
+        balance_after=new_balance,
+        currency=wallet.currency or "INR",
         transaction_type="credit",
+        status="completed",
+        reference_type="admin_adjustment",
+        reference_id=str(actor.id),
     )
     db.add(transaction)
     await db.commit()
@@ -417,11 +669,11 @@ async def add_wallet_money(
 
     wallet_event = {
         "type": "wallet_updated",
-        "balance": wallet.balance,
+        "balance": float(wallet.balance),
         "coins": wallet.coins,
         "transaction": {
             "title": transaction.title,
-            "amount": transaction.amount,
+            "amount": float(transaction.amount),
             "type": transaction.transaction_type,
         },
     }

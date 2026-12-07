@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -6,9 +7,90 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
+import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 import 'package:turf_app/features/turf_details/data/repositories/turf_repository.dart';
 import 'package:turf_app/features/turf_details/domain/models/slot.dart';
 import 'package:turf_app/features/turf_details/domain/models/turf.dart';
+
+bool isSlotOwnerBlocked(Slot slot, {DateTime? nowUtc}) {
+  final lockedUntil = slot.lockedUntil;
+  if (lockedUntil == null) return false;
+  final now = (nowUtc ?? DateTime.now().toUtc());
+  return lockedUntil.toUtc().isAfter(now.add(const Duration(hours: 1)));
+}
+
+bool isSlotActivelyLockedByOther(Slot slot, {int? currentUserId, DateTime? nowUtc}) {
+  final lockedUntil = slot.lockedUntil;
+  if (lockedUntil == null) return false;
+  final now = (nowUtc ?? DateTime.now().toUtc());
+  if (!lockedUntil.toUtc().isAfter(now)) return false;
+  if (isSlotOwnerBlocked(slot, nowUtc: now)) return false;
+  return currentUserId == null || slot.lockedBy != currentUserId;
+}
+
+bool isSlotUnavailable(Slot slot, {int? currentUserId, DateTime? nowUtc}) {
+  if (slot.isBooked) return true;
+  if (isSlotOwnerBlocked(slot, nowUtc: nowUtc)) return true;
+  if (isSlotActivelyLockedByOther(slot, currentUserId: currentUserId, nowUtc: nowUtc)) return true;
+  return false;
+}
+
+DateTime? _parseWsUtc(dynamic raw) {
+  if (raw == null) return null;
+  final s = raw.toString().trim();
+  if (s.isEmpty) return null;
+  if (s.endsWith('Z') || s.contains('+') || RegExp(r'-\d{2}:\d{2}$').hasMatch(s)) {
+    return DateTime.parse(s).toUtc();
+  }
+  return DateTime.parse('${s}Z').toUtc();
+}
+
+Slot applySlotWsEventToSlot(Slot oldSlot, Map<String, dynamic> data, {DateTime? nowUtc}) {
+  final type = data['type'] as String?;
+  final now = (nowUtc ?? DateTime.now().toUtc());
+
+  if (type == 'slot_locked') {
+    final lockedUntil = _parseWsUtc(data['locked_until']) ?? now.add(const Duration(minutes: 10));
+    final lockedBy = (data['locked_by'] as num?)?.toInt();
+    return oldSlot.copyWith(lockedUntil: lockedUntil, lockedBy: lockedBy);
+  }
+  if (type == 'slot_booked') {
+    final isBooked = data['is_booked'] as bool? ?? true;
+    final currentBookings = (data['current_bookings'] as num?)?.toInt() ?? oldSlot.currentBookings;
+    return oldSlot.copyWith(
+      isBooked: isBooked,
+      currentBookings: currentBookings,
+      clearLock: isBooked,
+    );
+  }
+  if (type == 'slot_released') {
+    final isBooked = data['is_booked'] as bool? ?? false;
+    final currentBookings = (data['current_bookings'] as num?)?.toInt() ?? oldSlot.currentBookings;
+    return oldSlot.copyWith(
+      isBooked: isBooked,
+      currentBookings: currentBookings,
+      clearLock: true,
+    );
+  }
+  if (type == 'slot_toggled') {
+    final isBlocked = data['is_blocked'] as bool?;
+    final isBooked = data['is_booked'] as bool? ?? oldSlot.isBooked;
+    if (isBlocked == true) {
+      final lockedUntil = _parseWsUtc(data['locked_until']) ?? now.add(const Duration(days: 30));
+      return oldSlot.copyWith(isBooked: isBooked, lockedUntil: lockedUntil);
+    }
+    if (isBlocked == false) {
+      return oldSlot.copyWith(isBooked: isBooked, clearLock: true);
+    }
+    final lockedUntil = _parseWsUtc(data['locked_until']);
+    return oldSlot.copyWith(
+      isBooked: isBooked,
+      lockedUntil: lockedUntil,
+      clearLock: lockedUntil == null,
+    );
+  }
+  return oldSlot;
+}
 
 enum _SlotTimingCategory {
   aiBest,
@@ -28,7 +110,11 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
   int selectedDateIndex = 0;
   Slot? selectedSlotObj;
   StreamSubscription<Map<String, dynamic>>? _wsSubscription;
+  StreamSubscription<String>? _reconnectSubscription;
   List<Slot>? _realtimeSlots;
+  String? _realtimeDateKey;
+  List<Slot>? _lastFetchedSlots;
+  bool _isLocking = false;
 
   final List<DateTime> dateOptions = List.generate(7, (i) => DateTime.now().add(Duration(days: i)));
 
@@ -43,46 +129,51 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
   void _initRealtimeSlots() {
     try {
       final realtime = ref.read(realtimeServiceProvider);
+      _reconnectSubscription = realtime.onReconnected.listen((channelPath) {
+        if (!mounted || channelPath != 'slots/${widget.turfId}') return;
+        final turfIdInt = int.tryParse(widget.turfId) ?? 1;
+        final dateStr = DateFormat('yyyy-MM-dd').format(dateOptions[selectedDateIndex]);
+        ref.invalidate(fetchSlotsProvider(turfIdInt, date: dateStr));
+      });
       _wsSubscription = realtime.connectToChannel('slots/${widget.turfId}').listen((data) {
         if (!mounted) return;
         final type = data['type'] as String?;
-        final slotId = data['slot_id'] as int?;
+        final slotId = (data['slot_id'] as num?)?.toInt();
+        final eventTurfId = (data['turf_id'] as num?)?.toInt();
+        final expectedTurfId = int.tryParse(widget.turfId);
         if (slotId == null) return;
+        if (eventTurfId != null && expectedTurfId != null && eventTurfId != expectedTurfId) {
+          return;
+        }
+
+        final currentUserId = ref.read(fetchUserProfileProvider).valueOrNull?.id;
 
         setState(() {
           if (_realtimeSlots != null) {
             final idx = _realtimeSlots!.indexWhere((s) => s.id == slotId);
             if (idx != -1) {
               final oldSlot = _realtimeSlots![idx];
-              if (type == 'slot_locked') {
-                if (selectedSlotObj?.id == slotId) {
-                  selectedSlotObj = null;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('⚠️ The slot you highlighted is currently held by another player.'),
-                      backgroundColor: Colors.amber,
-                      duration: Duration(seconds: 3),
-                    ),
-                  );
+              final updatedSlot = applySlotWsEventToSlot(oldSlot, data);
+              _realtimeSlots![idx] = updatedSlot;
+
+              if (selectedSlotObj?.id == slotId &&
+                  isSlotUnavailable(updatedSlot, currentUserId: currentUserId)) {
+                selectedSlotObj = null;
+                String msg = '⚠️ The selected slot is no longer available.';
+                if (type == 'slot_locked') {
+                  msg = '⚠️ The slot you highlighted is currently held by another player.';
+                } else if (type == 'slot_booked') {
+                  msg = '⚡ The selected slot was just booked by another player!';
+                } else if (type == 'slot_toggled') {
+                  msg = '⚠️ This slot was just blocked by venue management.';
                 }
-                _realtimeSlots![idx] = oldSlot.copyWith(isBooked: true);
-              } else if (type == 'slot_booked') {
-                if (selectedSlotObj?.id == slotId) {
-                  selectedSlotObj = null;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('⚡ The selected slot was just booked by another player!'),
-                      backgroundColor: Colors.redAccent,
-                      duration: Duration(seconds: 3),
-                    ),
-                  );
-                }
-                _realtimeSlots![idx] = oldSlot.copyWith(isBooked: true);
-              } else if (type == 'slot_released') {
-                _realtimeSlots![idx] = oldSlot.copyWith(isBooked: false);
-              } else if (type == 'slot_toggled') {
-                final isBooked = data['is_booked'] as bool? ?? !oldSlot.isBooked;
-                _realtimeSlots![idx] = oldSlot.copyWith(isBooked: isBooked);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(msg),
+                    backgroundColor: type == 'slot_booked' ? Colors.redAccent : Colors.amber,
+                    duration: const Duration(seconds: 3),
+                  ),
+                );
               }
             }
           }
@@ -96,14 +187,17 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
   @override
   void dispose() {
     _wsSubscription?.cancel();
+    _reconnectSubscription?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final turfIdInt = int.tryParse(widget.turfId) ?? 1;
+    final selectedDate = dateOptions[selectedDateIndex];
+    final dateStr = DateFormat('yyyy-MM-dd').format(selectedDate);
     final turfAsync = ref.watch(fetchTurfByIdProvider(turfIdInt));
-    final slotsAsync = ref.watch(fetchSlotsProvider(turfIdInt));
+    final slotsAsync = ref.watch(fetchSlotsProvider(turfIdInt, date: dateStr));
 
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
@@ -117,39 +211,77 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
         child: turfAsync.when(
           data: (turf) => slotsAsync.when(
             data: (slots) {
-              if (_realtimeSlots == null || _realtimeSlots!.isEmpty) {
-                _realtimeSlots = slots.isNotEmpty
-                    ? List<Slot>.from(slots)
-                    : _generateFallbackSlots(turf.id, dateOptions[selectedDateIndex]);
+              final currentUserId = ref.watch(fetchUserProfileProvider).valueOrNull?.id;
+              if (_realtimeDateKey != dateStr || !identical(slots, _lastFetchedSlots)) {
+                _realtimeDateKey = dateStr;
+                _lastFetchedSlots = slots;
+                _realtimeSlots = List<Slot>.from(slots);
+                if (selectedSlotObj != null &&
+                    !_realtimeSlots!.any(
+                      (s) => s.id == selectedSlotObj!.id && !isSlotUnavailable(s, currentUserId: currentUserId),
+                    )) {
+                  selectedSlotObj = null;
+                }
               }
-              return _buildContent(context, turf, _realtimeSlots!);
+              return _buildContent(context, turf, _realtimeSlots ?? slots, currentUserId: currentUserId);
             },
             loading: () => const Center(child: CircularProgressIndicator(color: AppTheme.primaryGreen)),
-            error: (err, stack) {
-              if (_realtimeSlots == null || _realtimeSlots!.isEmpty) {
-                _realtimeSlots = _generateFallbackSlots(turf.id, dateOptions[selectedDateIndex]);
-              }
-              return _buildContent(context, turf, _realtimeSlots!);
-            },
+            error: (err, stack) => _buildErrorState(
+              'Unable to load slots for $dateStr.',
+              () {
+                setState(() {
+                  _realtimeSlots = null;
+                  _lastFetchedSlots = null;
+                });
+                ref.invalidate(fetchSlotsProvider(turfIdInt, date: dateStr));
+              },
+            ),
           ),
           loading: () => const Center(child: CircularProgressIndicator(color: AppTheme.primaryGreen)),
-          error: (err, stack) {
-            final fallbackTurf = _getFallbackTurf(turfIdInt);
-            if (_realtimeSlots == null || _realtimeSlots!.isEmpty) {
-              _realtimeSlots = _generateFallbackSlots(turfIdInt, dateOptions[selectedDateIndex]);
-            }
-            return _buildContent(context, fallbackTurf, _realtimeSlots!);
-          },
+          error: (err, stack) => _buildErrorState(
+            'Unable to load venue details.',
+            () => ref.invalidate(fetchTurfByIdProvider(turfIdInt)),
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildContent(BuildContext context, Turf turf, List<Slot> slots) {
-    final availableSlots = slots.where((s) => !s.isBooked).toList();
+  Widget _buildErrorState(String message, VoidCallback onRetry) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline, color: Colors.redAccent, size: 44),
+            const SizedBox(height: 12),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: GoogleFonts.poppins(color: AppTheme.textWhite, fontSize: 14),
+            ),
+            const SizedBox(height: 16),
+            ElevatedButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Retry'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primaryGreen,
+                foregroundColor: Colors.black,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildContent(BuildContext context, Turf turf, List<Slot> slots, {int? currentUserId}) {
+    final availableSlots = slots.where((s) => !isSlotUnavailable(s, currentUserId: currentUserId)).toList();
     if (selectedSlotObj == null && availableSlots.isNotEmpty) {
       selectedSlotObj = availableSlots.firstWhere(
-        (s) => _getSlotCategory(s, slots) == _SlotTimingCategory.aiBest,
+        (s) => _getSlotCategory(s, slots, currentUserId: currentUserId) == _SlotTimingCategory.aiBest,
         orElse: () => availableSlots.first,
       );
     }
@@ -320,7 +452,9 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
                   Wrap(
                     spacing: 12,
                     runSpacing: 12,
-                    children: slots.map((slot) => _buildSlotTile(context, slot, slots, priceStr)).toList(),
+                    children: slots
+                        .map((slot) => _buildSlotTile(context, slot, slots, priceStr, currentUserId: currentUserId))
+                        .toList(),
                   ),
               ],
             ),
@@ -405,18 +539,44 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
                 width: double.infinity,
                 height: 52,
                 child: ElevatedButton(
-                  onPressed: selectedSlotObj == null
+                  onPressed: (selectedSlotObj == null || _isLocking)
                       ? null
                       : () async {
                           final slotToBook = selectedSlotObj!;
+                          final selectedDate = dateOptions[selectedDateIndex];
+                          final dateStr = DateFormat('yyyy-MM-dd').format(selectedDate);
+                          setState(() => _isLocking = true);
                           try {
                             await ref.read(turfRepositoryProvider).lockSlot(slotToBook.id);
-                          } catch (_) {}
-                          if (context.mounted) {
-                            context.push('/checkout', extra: {
-                              'turf': turf,
-                              'slot': slotToBook,
-                            });
+                            if (context.mounted) {
+                              await context.push('/checkout', extra: {
+                                'turf': turf,
+                                'slot': slotToBook,
+                                'selectedDate': selectedDate,
+                              });
+                              ref.invalidate(fetchSlotsProvider(turf.id, date: dateStr));
+                            }
+                          } catch (e) {
+                            String errMsg = 'Could not lock this slot. Please choose another slot.';
+                            if (e is DioException) {
+                              final data = e.response?.data;
+                              if (data is Map && data['detail'] != null) {
+                                errMsg = data['detail'].toString();
+                              } else if (e.response?.statusCode == 401) {
+                                errMsg = 'Please log in to lock and book a slot.';
+                              }
+                            }
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(errMsg),
+                                  backgroundColor: Colors.redAccent,
+                                ),
+                              );
+                            }
+                            ref.invalidate(fetchSlotsProvider(turf.id, date: dateStr));
+                          } finally {
+                            if (mounted) setState(() => _isLocking = false);
                           }
                         },
                   style: ElevatedButton.styleFrom(
@@ -424,10 +584,16 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
                     foregroundColor: Colors.black,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   ),
-                  child: Text(
-                    'Continue to Checkout',
-                    style: GoogleFonts.poppins(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
+                  child: _isLocking
+                      ? const SizedBox(
+                          height: 22,
+                          width: 22,
+                          child: CircularProgressIndicator(color: Colors.black, strokeWidth: 2.5),
+                        )
+                      : Text(
+                          'Continue to Checkout',
+                          style: GoogleFonts.poppins(fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
                 ),
               ),
             ],
@@ -437,38 +603,12 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
     );
   }
 
-  List<Slot> _generateFallbackSlots(int turfId, DateTime date) {
-    final times = [
-      {'start': 6, 'end': 7},
-      {'start': 7, 'end': 8},
-      {'start': 8, 'end': 9},
-      {'start': 16, 'end': 17},
-      {'start': 17, 'end': 18},
-      {'start': 18, 'end': 19},
-      {'start': 19, 'end': 20},
-      {'start': 20, 'end': 21},
-      {'start': 21, 'end': 22},
-    ];
-
-    return times.asMap().entries.map((e) {
-      final idx = e.key;
-      final t = e.value;
-      final start = DateTime(date.year, date.month, date.day, t['start']!, 0);
-      final end = DateTime(date.year, date.month, date.day, t['end']!, 0);
-      return Slot(
-        id: (turfId * 100) + idx + 1,
-        turfId: turfId,
-        startTime: start,
-        endTime: end,
-        isBooked: idx == 3,
-      );
-    }).toList();
-  }
-
-  _SlotTimingCategory _getSlotCategory(Slot slot, List<Slot> slots) {
+  _SlotTimingCategory _getSlotCategory(Slot slot, List<Slot> slots, {int? currentUserId}) {
     final hour = slot.startTime.toLocal().hour;
     // 7 PM - 8 PM (19:00) is the prime AI recommendation
-    final has7pmAvailable = slots.any((s) => !s.isBooked && s.startTime.toLocal().hour == 19);
+    final has7pmAvailable = slots.any(
+      (s) => !isSlotUnavailable(s, currentUserId: currentUserId) && s.startTime.toLocal().hour == 19,
+    );
     if (has7pmAvailable && hour == 19) {
       return _SlotTimingCategory.aiBest;
     }
@@ -577,13 +717,17 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
     );
   }
 
-  Widget _buildSlotTile(BuildContext context, Slot slot, List<Slot> slots, String priceStr) {
+  Widget _buildSlotTile(BuildContext context, Slot slot, List<Slot> slots, String priceStr, {int? currentUserId}) {
     final timeFormat = DateFormat('hh:mm a');
     final startStr = timeFormat.format(slot.startTime.toLocal());
     final endStr = timeFormat.format(slot.endTime.toLocal());
 
-    // 1. Booked Slot
-    if (slot.isBooked) {
+    // 1. Booked, Blocked, or Locked by another user
+    if (isSlotUnavailable(slot, currentUserId: currentUserId)) {
+      final isOwnerBlocked = isSlotOwnerBlocked(slot);
+      final badgeLabel = slot.isBooked
+          ? 'BOOKED'
+          : (isOwnerBlocked ? 'BLOCKED' : 'HELD');
       return Container(
         width: (MediaQuery.of(context).size.width - 52) / 2,
         padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 12),
@@ -618,7 +762,7 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Text(
-                    'BOOKED',
+                    badgeLabel,
                     style: GoogleFonts.poppins(
                       fontSize: 7.5,
                       fontWeight: FontWeight.bold,
@@ -630,7 +774,7 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              'Unavailable',
+              isOwnerBlocked ? 'Blocked by venue' : (slot.isBooked ? 'Unavailable' : 'Held by player'),
               style: GoogleFonts.poppins(fontSize: 11, color: const Color(0xFF455049)),
             ),
           ],
@@ -639,7 +783,7 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
     }
 
     // 2. Available Slot with AI Timing Categories
-    final category = _getSlotCategory(slot, slots);
+    final category = _getSlotCategory(slot, slots, currentUserId: currentUserId);
     final isBest = category == _SlotTimingCategory.aiBest;
     final isPopular = category == _SlotTimingCategory.popular;
     final isSelected = selectedSlotObj?.id == slot.id;
@@ -778,18 +922,6 @@ class _SlotSelectionScreenState extends ConsumerState<SlotSelectionScreen> {
           ],
         ),
       ),
-    );
-  }
-
-  Turf _getFallbackTurf(int turfId) {
-    return Turf(
-      id: turfId,
-      name: turfId == 2 ? 'City Arena Kilpauk' : 'Greenfield Sports Arena',
-      location: turfId == 2 ? 'Kilpauk, Chennai' : 'Koramangala, Bengaluru',
-      pricePerHour: turfId == 2 ? 1500.0 : 1200.0,
-      sportTypes: 'Football, Cricket',
-      averageRating: 4.8,
-      totalReviews: 124,
     );
   }
 }

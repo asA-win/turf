@@ -16,14 +16,20 @@ class BookingSuccessScreen extends StatelessWidget {
     final booking = data?['booking'] as Booking?;
     final turf = data?['turf'] as Turf?;
     final slot = data?['slot'] as Slot?;
+    final selectedDate = data?['selectedDate'] as DateTime?;
 
-    final bookingIdStr = booking != null ? 'BYS${booking.id.toString().padLeft(6, '0')}' : 'BYS202405241234';
-    final turfName = turf?.name ?? 'Turf Arena';
-    final priceStr = booking != null ? '₹${booking.totalPrice.toInt()}' : '₹1,200';
+    final bookingIdStr = booking != null
+        ? (booking.passCode ?? 'BYS-${booking.id.toString().padLeft(6, '0')}')
+        : 'Pending';
+    final turfName = booking?.turfName ?? turf?.name ?? 'Turf Arena';
+    final priceStr = booking != null ? '₹${booking.totalPrice.toInt()}' : '—';
 
-    final timeStr = slot != null
-        ? '${DateFormat('EEE, dd MMM yyyy').format(slot.startTime.toLocal())} • ${DateFormat('hh:mm a').format(slot.startTime.toLocal())} - ${DateFormat('hh:mm a').format(slot.endTime.toLocal())}'
-        : 'Confirmed Slot';
+    final slotStart = booking?.slotStartTime ?? slot?.startTime;
+    final slotEnd = booking?.slotEndTime ?? slot?.endTime;
+    final displayDate = selectedDate ?? slotStart?.toLocal() ?? booking?.bookingDate.toLocal();
+    final timeStr = (slotStart != null && slotEnd != null)
+        ? '${DateFormat('EEE, dd MMM yyyy').format(displayDate ?? slotStart.toLocal())} • ${DateFormat('hh:mm a').format(slotStart.toLocal())} - ${DateFormat('hh:mm a').format(slotEnd.toLocal())}'
+        : (displayDate != null ? DateFormat('EEE, dd MMM yyyy').format(displayDate) : 'Confirmed Slot');
 
     return Scaffold(
       backgroundColor: AppTheme.backgroundBlack,
@@ -132,7 +138,7 @@ class BookingSuccessScreen extends StatelessWidget {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'Amount Paid: $priceStr • Confirmed',
+                              'Amount Paid: $priceStr • ${(booking?.status ?? 'confirmed').toUpperCase()}',
                               style: GoogleFonts.poppins(fontSize: 12, color: AppTheme.primaryGreen, fontWeight: FontWeight.bold),
                             ),
                           ],

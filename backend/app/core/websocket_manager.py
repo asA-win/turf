@@ -1,6 +1,8 @@
 import json
+import time
 from typing import Dict, Iterable, List, Optional, Set
 from fastapi import WebSocket
+from starlette.websockets import WebSocketState
 
 
 class ConnectionManager:
@@ -28,6 +30,20 @@ class ConnectionManager:
             await websocket.accept()
         if channel not in self.active_connections:
             self.active_connections[channel] = []
+        if user_id is not None:
+            existing_same_user = [
+                old_ws
+                for old_ws in list(self.active_connections[channel])
+                if self.connection_meta.get(old_ws, {}).get("user_id") == user_id
+            ]
+            for old_ws in existing_same_user:
+                try:
+                    await old_ws.close(code=1000, reason="Replaced by newer connection")
+                except Exception:
+                    pass
+                self.disconnect(old_ws, channel)
+            if channel not in self.active_connections:
+                self.active_connections[channel] = []
         self.active_connections[channel].append(websocket)
         self.connection_meta[websocket] = {
             "channel": channel,
@@ -95,6 +111,35 @@ class ConnectionManager:
                 dead_connections.append(connection)
         for dead in dead_connections:
             self.disconnect(dead, channel)
+
+    async def cleanup_stale_connections(self, now_ts: Optional[float] = None) -> int:
+        """Close and remove disconnected or JWT-expired WebSocket connections."""
+        now = time.time() if now_ts is None else now_ts
+        stale: list[tuple[WebSocket, str, bool]] = []
+        for ws, meta in list(self.connection_meta.items()):
+            channel = meta.get("channel", "")
+            exp = meta.get("exp")
+            is_expired = False
+            if exp is not None:
+                try:
+                    is_expired = now >= float(exp)
+                except (TypeError, ValueError):
+                    is_expired = True
+            is_disconnected = (
+                getattr(ws, "client_state", None) == WebSocketState.DISCONNECTED
+                or getattr(ws, "application_state", None) == WebSocketState.DISCONNECTED
+            )
+            if is_expired or is_disconnected:
+                stale.append((ws, channel, is_expired))
+
+        for ws, channel, is_expired in stale:
+            if is_expired:
+                try:
+                    await ws.close(code=1008, reason="Token expired")
+                except Exception:
+                    pass
+            self.disconnect(ws, channel)
+        return len(stale)
 
     async def broadcast(self, channel: str, message: dict):
         if channel in self.active_connections:

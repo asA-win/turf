@@ -503,6 +503,12 @@ async def register_team_for_tournament(
                 detail=f"A team named '{clean_team_name}' is already registered in this tournament.",
             )
 
+        if float(t.entry_fee or 0) > 0:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail="This tournament requires a verified entry-fee payment. Use POST /api/v1/payments/tournaments/initiate.",
+            )
+
         players_list = req.players or []
         players_count = max(len(players_list), 1)
 

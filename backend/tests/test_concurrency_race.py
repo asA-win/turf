@@ -7,7 +7,7 @@ from sqlalchemy.future import select
 from httpx import AsyncClient, ASGITransport
 
 from main import app
-from app.db.models import Turf, Slot, Booking, User
+from app.db.models import Turf, Slot, Booking, User, Wallet
 from app.core.security import create_access_token
 
 @pytest.mark.asyncio
@@ -61,6 +61,9 @@ async def test_simultaneous_booking_race_condition(async_client, test_engine):
         )
         session.add(user_a)
         session.add(user_b)
+        await session.flush()
+        session.add(Wallet(user_id=user_a.id, balance=5000.0, coins=0))
+        session.add(Wallet(user_id=user_b.id, balance=5000.0, coins=0))
         await session.commit()
         await session.refresh(turf)
         await session.refresh(slot)
@@ -75,12 +78,13 @@ async def test_simultaneous_booking_race_condition(async_client, test_engine):
     booking_payload = {
         "turf_id": turf_id,
         "slot_id": slot_id,
-        "booking_type": "full"
+        "booking_type": "full",
+        "use_wallet": True,
     }
 
     # Fire requests for both users
     res_a = await async_client.post(
-        "/api/v1/bookings/",
+        "/api/v1/payments/bookings/initiate",
         json=booking_payload,
         headers={"Authorization": f"Bearer {token_a}"}
     )
@@ -88,7 +92,7 @@ async def test_simultaneous_booking_race_condition(async_client, test_engine):
 
     # Second user tries to book the same slot -> must fail with 400
     res_b = await async_client.post(
-        "/api/v1/bookings/",
+        "/api/v1/payments/bookings/initiate",
         json=booking_payload,
         headers={"Authorization": f"Bearer {token_b}"}
     )
@@ -109,7 +113,7 @@ async def test_simultaneous_booking_race_condition(async_client, test_engine):
         assert db_slot.current_bookings == 1
 
     # Cancellation test: User A cancels the booking
-    booking_id = res_a.json()["id"]
+    booking_id = res_a.json()["booking_id"]
     cancel_res = await async_client.post(
         f"/api/v1/bookings/{booking_id}/cancel",
         headers={"Authorization": f"Bearer {token_a}"}
@@ -126,12 +130,12 @@ async def test_simultaneous_booking_race_condition(async_client, test_engine):
 
     # Now the previously rejected User B can successfully book the slot!
     retry_res = await async_client.post(
-        "/api/v1/bookings/",
+        "/api/v1/payments/bookings/initiate",
         json=booking_payload,
         headers={"Authorization": f"Bearer {token_b}"}
     )
     assert retry_res.status_code == 200, retry_res.text
-    assert retry_res.json()["slot_id"] == slot_id
+    assert retry_res.json()["booking_status"] == "confirmed"
 
 @pytest.mark.asyncio
 async def test_slot_temporary_lock_prevents_race(async_client, test_engine):
@@ -164,6 +168,9 @@ async def test_slot_temporary_lock_prevents_race(async_client, test_engine):
         user_other = User(firebase_uid="uid_other", email="other@turftest.com", role="user", is_verified=True)
         session.add(user_lock)
         session.add(user_other)
+        await session.flush()
+        session.add(Wallet(user_id=user_lock.id, balance=5000.0, coins=0))
+        session.add(Wallet(user_id=user_other.id, balance=5000.0, coins=0))
         await session.commit()
         await session.refresh(slot)
         await session.refresh(user_lock)
@@ -183,18 +190,18 @@ async def test_slot_temporary_lock_prevents_race(async_client, test_engine):
 
     # Step 2: User other attempts to book locked slot -> must be rejected
     fail_res = await async_client.post(
-        "/api/v1/bookings/",
-        json={"turf_id": turf_id, "slot_id": slot_id, "booking_type": "full"},
+        "/api/v1/payments/bookings/initiate",
+        json={"turf_id": turf_id, "slot_id": slot_id, "booking_type": "full", "use_wallet": True},
         headers={"Authorization": f"Bearer {token_other}"}
     )
-    assert fail_res.status_code == 400
-    assert "temporarily held" in fail_res.json()["detail"].lower()
+    assert fail_res.status_code == 409
+    assert "locked" in fail_res.json()["detail"].lower()
 
     # Step 3: User lock books the slot -> succeeds
     success_res = await async_client.post(
-        "/api/v1/bookings/",
-        json={"turf_id": turf_id, "slot_id": slot_id, "booking_type": "full"},
+        "/api/v1/payments/bookings/initiate",
+        json={"turf_id": turf_id, "slot_id": slot_id, "booking_type": "full", "use_wallet": True},
         headers={"Authorization": f"Bearer {token_lock}"}
     )
     assert success_res.status_code == 200
-    assert success_res.json()["slot_id"] == slot_id
+    assert success_res.json()["booking_status"] == "confirmed"

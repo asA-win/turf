@@ -164,20 +164,46 @@ Future<UserProfile?> fetchUserProfile(Ref ref) async {
       return await syncFirebaseUserProfile(dio, user);
     }
     return null;
+  } on ProfileSyncException catch (syncErr) {
+    final status = syncErr.statusCode;
+    if (status == 401 || status == 403 || status == 404) {
+      debugPrint('fetchUserProfile auth/missing error ($status): ${syncErr.message}');
+      return null;
+    }
+    debugPrint('fetchUserProfile transient sync error ($status): ${syncErr.message}');
+    rethrow;
   } on DioException catch (e) {
-    if (e.response?.statusCode == 404 && user != null) {
+    final status = e.response?.statusCode;
+    if (status == 404 && user != null) {
       try {
         return await syncFirebaseUserProfile(dio, user);
-      } catch (syncErr) {
-        debugPrint('Sync failed: $syncErr');
+      } on ProfileSyncException catch (syncErr) {
+        final syncStatus = syncErr.statusCode;
+        if (syncStatus == null ||
+            syncStatus >= 500 ||
+            syncStatus == 408 ||
+            syncStatus == 429) {
+          rethrow;
+        }
+        debugPrint('Sync failed ($syncStatus): $syncErr');
         return null;
+      } catch (syncErr) {
+        debugPrint('Sync failed transiently: $syncErr');
+        throw const ProfileSyncException('Temporary profile synchronization error.');
       }
     }
-    debugPrint('fetchUserProfile error: $e');
-    return null;
+    if (status == 401 || status == 403 || status == 404) {
+      debugPrint('fetchUserProfile auth error ($status): $e');
+      return null;
+    }
+    debugPrint('fetchUserProfile transient error ($status): $e');
+    throw ProfileSyncException(
+      'Temporary error verifying session.',
+      statusCode: status,
+    );
   } catch (e) {
-    debugPrint('fetchUserProfile error: $e');
-    return null;
+    debugPrint('fetchUserProfile unexpected transient error: $e');
+    throw ProfileSyncException('Temporary error verifying session: $e');
   }
 }
 

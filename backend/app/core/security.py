@@ -399,3 +399,49 @@ async def sqlite_tx_guard(db, namespace: str):
             yield
     else:
         yield
+
+
+def normalize_phone_e164(raw_phone: str, *, default_country_code: str = "91") -> str:
+    """Normalize a phone string into canonical E.164 (+digits, 8 to 15 digits)."""
+    trimmed = (raw_phone or "").strip()
+    if not trimmed:
+        raise ValueError("Phone number is required")
+
+    digits = re.sub(r"[^0-9]", "", trimmed)
+    if trimmed.startswith("+"):
+        final_digits = digits
+    elif trimmed.startswith("00"):
+        final_digits = digits[2:]
+    elif len(digits) == 10:
+        final_digits = f"{default_country_code}{digits}"
+    else:
+        final_digits = digits
+
+    if len(final_digits) < 8 or len(final_digits) > 15:
+        raise ValueError("Please enter a valid phone number (8 to 15 digits)")
+    return f"+{final_digits}"
+
+
+def phone_lookup_candidates(raw_phone: str, *, default_country_code: str = "91") -> list[str]:
+    """Return candidate phone representations (E.164, digits-only, 10-digit local, stripped) for legacy DB lookups."""
+    trimmed = (raw_phone or "").strip()
+    if not trimmed:
+        return []
+
+    candidates: list[str] = []
+
+    def _add(val: str) -> None:
+        if val and val not in candidates:
+            candidates.append(val)
+
+    e164 = normalize_phone_e164(trimmed, default_country_code=default_country_code)
+    _add(e164)
+    digits = e164[1:]
+    _add(digits)
+    if digits.startswith(default_country_code) and len(digits) == len(default_country_code) + 10:
+        _add(digits[len(default_country_code):])
+    _add(trimmed)
+    compact = trimmed.replace(" ", "")
+    _add(compact)
+    return candidates
+

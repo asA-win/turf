@@ -26,6 +26,9 @@ class FakeRealtimeService implements RealtimeService {
   Stream<Map<String, dynamic>> connectToChannel(String path) => const Stream.empty();
 
   @override
+  Stream<String> get onReconnected => const Stream.empty();
+
+  @override
   void sendMessage(Map<String, dynamic> message, {String? channelPath}) {}
 
   @override

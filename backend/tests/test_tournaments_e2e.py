@@ -76,7 +76,7 @@ async def test_tournament_full_lifecycle_and_ownership(async_client, test_engine
             "city": "Bangalore",
             "banner_image": "https://example.com/banner.jpg",
             "prize_pool": 75000.0,
-            "entry_fee": 1500.0,
+            "entry_fee": 0.0,
             "total_teams": 4,
             "rules": "Standard FIFA rules apply.",
             "status": "Open Entry",

@@ -14,6 +14,8 @@ Slot _$SlotFromJson(Map<String, dynamic> json) => Slot(
   isBooked: json['is_booked'] as bool,
   capacity: (json['capacity'] as num?)?.toInt() ?? 1,
   currentBookings: (json['current_bookings'] as num?)?.toInt() ?? 0,
+  lockedUntil: Slot._parseUtcNullable(json['locked_until']),
+  lockedBy: (json['locked_by'] as num?)?.toInt(),
 );
 
 Map<String, dynamic> _$SlotToJson(Slot instance) => <String, dynamic>{
@@ -24,4 +26,6 @@ Map<String, dynamic> _$SlotToJson(Slot instance) => <String, dynamic>{
   'is_booked': instance.isBooked,
   'capacity': instance.capacity,
   'current_bookings': instance.currentBookings,
+  'locked_until': Slot._toIsoNullable(instance.lockedUntil),
+  'locked_by': instance.lockedBy,
 };

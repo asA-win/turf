@@ -19,7 +19,7 @@ class ApiConstants {
   static String get turfsUrl => '$baseUrl/turfs';
   static String get bookingsUrl => '$baseUrl/bookings';
   
-  // Timeout values
-  static const int connectTimeout = 30000;
-  static const int receiveTimeout = 30000;
+  // Timeout values (60s to accommodate Render free-tier cold starts)
+  static const int connectTimeout = 60000;
+  static const int receiveTimeout = 60000;
 }

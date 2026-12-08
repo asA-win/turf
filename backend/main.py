@@ -255,6 +255,33 @@ async def run_auto_migrations():
                 except Exception as e:
                     logger.debug(f"SQLite bookings pragma note: {e}")
 
+                for tbl_name, additions in (
+                    ("wallets", [("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"), ("updated_at", "TIMESTAMP")]),
+                    (
+                        "wallet_transactions",
+                        [
+                            ("balance_after", "NUMERIC(12,2)"),
+                            ("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"),
+                            ("status", "VARCHAR(32) NOT NULL DEFAULT 'completed'"),
+                            ("reference_type", "VARCHAR(32)"),
+                            ("reference_id", "VARCHAR(128)"),
+                            ("idempotency_key", "VARCHAR(128)"),
+                        ],
+                    ),
+                ):
+                    try:
+                        cols_res = await conn.execute(text(f"PRAGMA table_info({tbl_name})"))
+                        existing_cols = {row[1] for row in cols_res.fetchall()}
+                        for col_name, col_type in additions:
+                            if col_name not in existing_cols:
+                                try:
+                                    await conn.execute(text(f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_type}"))
+                                    logger.info(f"SQLite auto-migration: Added {tbl_name}.{col_name}")
+                                except Exception as e:
+                                    logger.debug(f"SQLite {tbl_name} col add note ({col_name}): {e}")
+                    except Exception as e:
+                        logger.debug(f"SQLite {tbl_name} pragma note: {e}")
+
                 sqlite_new_table_statements = [
                     "CREATE INDEX IF NOT EXISTS ix_bookings_pass_code ON bookings (pass_code)",
                     """CREATE TABLE IF NOT EXISTS stock_holdings (
@@ -404,6 +431,14 @@ async def run_auto_migrations():
                 "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancellation_reason VARCHAR(255)",
                 "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP",
                 "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE wallets ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'INR'",
+                "ALTER TABLE wallets ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS balance_after NUMERIC(12,2)",
+                "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'INR'",
+                "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'completed'",
+                "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS reference_type VARCHAR(32)",
+                "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS reference_id VARCHAR(128)",
+                "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)",
                 "CREATE INDEX IF NOT EXISTS ix_bookings_pass_code ON bookings (pass_code)",
                 """CREATE TABLE IF NOT EXISTS stock_holdings (
                     id SERIAL PRIMARY KEY,

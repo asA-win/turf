@@ -103,11 +103,11 @@ class _TeamDashboardScreenState extends ConsumerState<TeamDashboardScreen> {
           ),
           data: (teams) {
             final team = teams.isNotEmpty ? teams.first : null;
-            final teamName = team?['name']?.toString() ?? 'Turf Titans';
-            final matches = team?['matches_played']?.toString() ?? '12';
-            final wins = team?['wins']?.toString() ?? '9';
-            final goals = team?['goals_scored']?.toString() ?? '32';
-            final rank = team?['rank']?.toString() ?? '2';
+            final teamName = team?['name']?.toString() ?? 'No Team Yet';
+            final matches = team?['matches_played']?.toString() ?? '0';
+            final wins = team?['wins']?.toString() ?? '0';
+            final goals = team?['goals_scored']?.toString() ?? '0';
+            final rank = team?['rank']?.toString() ?? '-';
 
             return SingleChildScrollView(
               padding: const EdgeInsets.all(20),

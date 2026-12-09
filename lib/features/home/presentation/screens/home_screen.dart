@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:go_router/go_router.dart';
+import 'package:turf_app/core/providers/api_client.dart';
 import 'package:turf_app/core/services/realtime_service.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/core/providers/location_provider.dart';
@@ -27,12 +28,77 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    _loadActiveMatches();
     try {
       final realtime = ref.read(realtimeServiceProvider);
       _bookingUpdatesSub = realtime.subscribeToChannel('booking_updates').listen((_) {
         if (!mounted) return;
         ref.invalidate(fetchTurfsProvider);
+        _loadActiveMatches();
       });
+    } catch (_) {}
+  }
+
+  Future<void> _loadActiveMatches() async {
+    try {
+      final dio = ref.read(dioClientProvider);
+      final res = await dio.get('/matches/', queryParameters: {'status': 'live'});
+      final data = res.data;
+      final List<Map<String, dynamic>> loaded = [];
+      if (data is List) {
+        for (final item in data) {
+          final sport = (item['sport_type'] as String? ?? 'Football');
+          final turf = item['turf'] as Map<String, dynamic>?;
+          final turfName = item['venue_name'] ?? turf?['name'] ?? 'Turf Arena';
+          final location = item['location'] ?? turf?['location'] ?? '';
+          IconData sportIcon = Icons.sports_soccer_rounded;
+          Color accentColor = const Color(0xFF00E5FF);
+          switch (sport.toLowerCase()) {
+            case 'cricket':
+              sportIcon = Icons.sports_cricket_rounded;
+              accentColor = const Color(0xFFFF9800);
+              break;
+            case 'badminton':
+              sportIcon = Icons.sports_tennis_rounded;
+              accentColor = const Color(0xFF10B981);
+              break;
+            case 'basketball':
+              sportIcon = Icons.sports_basketball_rounded;
+              accentColor = const Color(0xFFF59E0B);
+              break;
+          }
+          loaded.add({
+            'id': item['id'],
+            'sport': sport,
+            'sportIcon': sportIcon,
+            'accentColor': accentColor,
+            'teamA': item['team_a_name'] ?? 'Team A',
+            'teamB': item['team_b_name'] ?? 'Team B',
+            'scoreA': (item['team_a_score'] ?? 0).toString(),
+            'scoreB': (item['team_b_score'] ?? 0).toString(),
+            'minute': item['status'] == 'live' ? 'LIVE' : (item['status'] ?? 'LIVE'),
+            'status': 'LIVE',
+            'venue': turfName,
+            'court': 'Pitch',
+            'location': location,
+            'playersCount': item['current_players_count'] ?? 10,
+            'event': 'Live on-pitch action',
+            'scoreboardConfig': {
+              'sport': sport.toLowerCase(),
+              'turfName': turfName,
+              'teamA': item['team_a_name'] ?? 'Team A',
+              'teamB': item['team_b_name'] ?? 'Team B',
+              'id': item['id'],
+              'backendId': item['id'],
+              'isViewOnly': true,
+              'readOnly': true,
+            },
+          });
+        }
+      }
+      if (mounted) {
+        setState(() => _activeMatches = loaded);
+      }
     } catch (_) {}
   }
 
@@ -51,110 +117,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     {'name': 'More', 'icon': Icons.more_horiz},
   ];
 
-  final List<Map<String, dynamic>> _activeMatches = [
-    {
-      'id': 101,
-      'sport': 'Football',
-      'sportIcon': Icons.sports_soccer_rounded,
-      'accentColor': const Color(0xFF00E5FF),
-      'teamA': 'Turf Titans',
-      'teamB': 'Kickers United',
-      'scoreA': '2',
-      'scoreB': '1',
-      'minute': "68'",
-      'status': 'LIVE 2nd Half',
-      'venue': 'Play Arena',
-      'court': 'Pitch 1',
-      'location': 'Koramangala, Bengaluru',
-      'playersCount': 10,
-      'event': "Goal by Rahul 54'",
-      'scoreboardConfig': {
-        'sport': 'football',
-        'turfName': 'Play Arena',
-        'teamA': 'Turf Titans',
-        'teamB': 'Kickers United',
-        'isViewOnly': true,
-        'readOnly': true,
-      },
-    },
-    {
-      'id': 102,
-      'sport': 'Cricket',
-      'sportIcon': Icons.sports_cricket_rounded,
-      'accentColor': const Color(0xFFFF9800),
-      'teamA': 'Blaster XI',
-      'teamB': 'Royal Chalks',
-      'scoreA': '78/3',
-      'scoreB': '62/5',
-      'minute': '6.4 ov',
-      'status': 'LIVE 2nd Innings',
-      'venue': 'Turf Nation',
-      'court': 'Box 2',
-      'location': 'Electronic City, Bengaluru',
-      'playersCount': 12,
-      'event': 'Target: 79 • Req: 17 off 8b',
-      'scoreboardConfig': {
-        'sport': 'cricket',
-        'turfName': 'Turf Nation',
-        'teamA': 'Blaster XI',
-        'teamB': 'Royal Chalks',
-        'cricketOvers': 8,
-        'isViewOnly': true,
-        'readOnly': true,
-      },
-    },
-    {
-      'id': 103,
-      'sport': 'Badminton',
-      'sportIcon': Icons.sports_tennis_rounded,
-      'accentColor': const Color(0xFF10B981),
-      'teamA': 'Smash Kings',
-      'teamB': 'Drop Shots',
-      'scoreA': '14',
-      'scoreB': '11',
-      'minute': 'Set 3',
-      'status': 'LIVE Decider',
-      'venue': 'Victory Turf',
-      'court': 'Court A',
-      'location': 'Bellandur, Bengaluru',
-      'playersCount': 4,
-      'event': 'Decider Game in progress',
-      'scoreboardConfig': {
-        'sport': 'badminton',
-        'turfName': 'Victory Turf',
-        'teamA': 'Smash Kings',
-        'teamB': 'Drop Shots',
-        'badmintonPoints': 21,
-        'isViewOnly': true,
-        'readOnly': true,
-      },
-    },
-    {
-      'id': 104,
-      'sport': 'Basketball',
-      'sportIcon': Icons.sports_basketball_rounded,
-      'accentColor': const Color(0xFFF59E0B),
-      'teamA': 'Hoop Stars',
-      'teamB': 'Slam Dunkers',
-      'scoreA': '42',
-      'scoreB': '38',
-      'minute': 'Q3 02:45',
-      'status': 'LIVE Q3',
-      'venue': 'Greenfield Arena',
-      'court': 'Court 2',
-      'location': 'HSR Layout, Bengaluru',
-      'playersCount': 10,
-      'event': '3-Pointer by Sameer',
-      'scoreboardConfig': {
-        'sport': 'basketball',
-        'turfName': 'Greenfield Arena',
-        'teamA': 'Hoop Stars',
-        'teamB': 'Slam Dunkers',
-        'isViewOnly': true,
-        'readOnly': true,
-      },
-    },
-  ];
+  List<Map<String, dynamic>> _activeMatches = [];
 
   @override
   Widget build(BuildContext context) {
@@ -266,31 +229,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           children: [
             GestureDetector(
               onTap: () => context.push('/notifications'),
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  const Icon(Icons.notifications_none_outlined, color: Colors.white, size: 24),
-                  Positioned(
-                    top: -2,
-                    right: -2,
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: const BoxDecoration(
-                        color: AppTheme.primaryGreen,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Text(
-                        '3',
-                        style: GoogleFonts.poppins(
-                          fontSize: 9,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.black,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+              child: const Icon(Icons.notifications_none_outlined, color: Colors.white, size: 24),
             ),
             const SizedBox(width: 12),
             const BysProfileAvatar(size: 34),
@@ -929,6 +868,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             const SizedBox(height: 12),
 
             // Live Matches Horizontal Scroll Inside Option
+            if (_activeMatches.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  'No live matches right now.',
+                  style: GoogleFonts.poppins(fontSize: 11, color: const Color(0xFF7E9283)),
+                ),
+              )
+            else
             SizedBox(
               height: 114,
               child: ListView.separated(
@@ -1216,7 +1164,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   Consumer(
                     builder: (context, ref, _) {
                       final sportParam = (_selectedSport == 'All' || _selectedSport == 'More') ? null : _selectedSport;
-                      final count = ref.watch(fetchTurfsProvider(null, sportParam)).valueOrNull?.length ?? 3;
+                      final count = ref.watch(fetchTurfsProvider(null, sportParam)).valueOrNull?.length ?? 0;
                       return Container(
                         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                         decoration: BoxDecoration(
@@ -1325,6 +1273,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   // Active Matches Horizontal List for main feed when 'active' mode is selected
   Widget _buildActiveMatchesList(BuildContext context) {
+    if (_activeMatches.isEmpty) {
+      return Container(
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: const Color(0xFF101912),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: const Color(0xFF1B2A1F)),
+        ),
+        child: Center(
+          child: Text(
+            'No live matches in progress right now.',
+            style: GoogleFonts.poppins(fontSize: 12, color: const Color(0xFF8E9E94)),
+          ),
+        ),
+      );
+    }
     return SizedBox(
       height: 230,
       child: ListView.separated(

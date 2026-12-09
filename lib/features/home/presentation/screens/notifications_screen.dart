@@ -18,53 +18,7 @@ class _NotificationsScreenState extends ConsumerState<NotificationsScreen> with 
   StreamSubscription<Map<String, dynamic>>? _bookingSub;
   StreamSubscription<Map<String, dynamic>>? _scoreboardSub;
 
-  final List<Map<String, dynamic>> _notifications = [
-    {
-      'category': 'Booking',
-      'title': 'Booking Confirmed',
-      'body': 'Your booking at Green Field Arena on 18 May 2025, 7:00 PM is confirmed.',
-      'time': '10:30 AM',
-      'isToday': true,
-      'unread': true,
-      'icon': Icons.calendar_today,
-    },
-    {
-      'category': 'Match',
-      'title': 'Match Reminder',
-      'body': 'You have a match today at Goal Diggers ground at 7:00 PM.',
-      'time': '08:15 AM',
-      'isToday': true,
-      'unread': true,
-      'icon': Icons.sports_soccer,
-    },
-    {
-      'category': 'Offer',
-      'title': 'Special Offer',
-      'body': 'Get 20% off on your next booking. Use code: BYS20',
-      'time': '08:45 AM',
-      'isToday': true,
-      'unread': false,
-      'icon': Icons.local_offer,
-    },
-    {
-      'category': 'Booking',
-      'title': 'Payment Successful',
-      'body': 'Payment of ₹1200 for booking was successful.',
-      'time': '07:30 PM',
-      'isToday': false,
-      'unread': false,
-      'icon': Icons.payment,
-    },
-    {
-      'category': 'Booking',
-      'title': 'Review Request',
-      'body': 'How was your experience at Kick Off Turf?',
-      'time': '06:20 PM',
-      'isToday': false,
-      'unread': false,
-      'icon': Icons.rate_review,
-    },
-  ];
+  final List<Map<String, dynamic>> _notifications = [];
 
   @override
   void initState() {

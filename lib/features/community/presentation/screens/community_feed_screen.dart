@@ -52,56 +52,7 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
         (sum, f) => sum + ((f['unread'] is num) ? (f['unread'] as num).toInt() : 0),
       );
 
-  static final List<Map<String, dynamic>> _defaultDemoFriends = [
-    {
-      'id': 1001,
-      'name': 'Rahul Sharma',
-      'username': 'rahul_sharma',
-      'role': 'Striker • Titans',
-      'avatar': 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=100',
-      'lastMsg': 'Are you free for turf match at 7 PM? ⚽',
-      'time': '10:20 AM',
-      'unread': 2,
-      'isOnline': true,
-      'status': 'Online',
-    },
-    {
-      'id': 1002,
-      'name': 'Alex Johnson',
-      'username': 'alex_j',
-      'role': 'Midfielder • Play Arena',
-      'avatar': 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100',
-      'lastMsg': 'Booked slot at Greenfield Arena 👍',
-      'time': '9:45 AM',
-      'unread': 1,
-      'isOnline': true,
-      'status': 'Online',
-    },
-    {
-      'id': 1003,
-      'name': 'Thunder Strikers FC',
-      'username': 'thunder_strikers',
-      'role': 'Team Group • 12 members',
-      'avatar': 'https://images.unsplash.com/photo-1529900748604-07564a03e7a6?w=100',
-      'lastMsg': 'Captain John: Lineup for Sunday Summer Cup 🏆',
-      'time': 'Yesterday',
-      'unread': 0,
-      'isOnline': false,
-      'status': 'Offline',
-    },
-    {
-      'id': 1004,
-      'name': 'David Williams',
-      'username': 'david_w',
-      'role': 'Goalkeeper • Wolves',
-      'avatar': 'https://images.unsplash.com/photo-1492562080023-ab3db95bfbce?w=100',
-      'lastMsg': 'Clean sheet locked in today! 🧤',
-      'time': '2 days ago',
-      'unread': 0,
-      'isOnline': false,
-      'status': 'Offline',
-    },
-  ];
+  static final List<Map<String, dynamic>> _defaultDemoFriends = [];
 
   @override
   void initState() {
@@ -345,79 +296,11 @@ class _CommunityFeedScreenState extends ConsumerState<CommunityFeedScreen> {
     super.dispose();
   }
 
-  final List<Map<String, dynamic>> posts = [
-    {
-      'id': 1,
-      'author': 'Alex Johnson',
-      'role': 'Midfielder • Titans',
-      'avatar': 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=100',
-      'time': '2 hrs ago • Play Arena',
-      'content': 'Great match last night! ⚽🔥 What an incredible comeback victory in the 88th minute! Shoutout to the defense.',
-      'image': 'https://images.unsplash.com/photo-1529900748604-07564a03e7a6?w=800',
-      'likes': 104,
-      'isLiked': false,
-      'comments': 24,
-    },
-    {
-      'id': 2,
-      'author': 'Rahul Sharma',
-      'role': 'Turf Coach',
-      'avatar': 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100',
-      'time': '4 hrs ago • Greenfield Arena',
-      'content': 'Morning football drills underway! Working on short passing rhythm and high pressing transitions. 🏃‍♂️💨',
-      'image': 'https://images.unsplash.com/photo-1574629810360-7efbbe195018?w=800',
-      'likes': 88,
-      'isLiked': true,
-      'comments': 12,
-    },
-    {
-      'id': 3,
-      'author': 'David Williams',
-      'role': 'Goalkeeper',
-      'avatar': 'https://images.unsplash.com/photo-1492562080023-ab3db95bfbce?w=100',
-      'time': 'Yesterday • City Arena',
-      'content': 'Clean sheet locked in! 🧤 Nothing gets past this wall today. Excited for the weekend tournament playoffs!',
-      'image': 'https://images.unsplash.com/photo-1518604666860-9ed391f76460?w=800',
-      'likes': 142,
-      'isLiked': false,
-      'comments': 31,
-    },
-  ];
+  final List<Map<String, dynamic>> posts = [];
 
   List<Map<String, dynamic>> friendsList = [];
 
-  final Map<int, List<Map<String, dynamic>>> _postComments = {
-    1: [
-      {
-        'author': 'Rahul Sharma',
-        'avatar': 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=100',
-        'text': 'What an incredible winner in stoppage time! 🔥',
-        'time': '1 hr ago',
-      },
-      {
-        'author': 'David Williams',
-        'avatar': 'https://images.unsplash.com/photo-1492562080023-ab3db95bfbce?w=100',
-        'text': 'Defense held strong! See you on Friday 🧤',
-        'time': '35 mins ago',
-      },
-    ],
-    2: [
-      {
-        'author': 'Alex Johnson',
-        'avatar': 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100',
-        'text': 'Drills looked intense, coach! Ready for the match ⚽',
-        'time': '2 hrs ago',
-      },
-    ],
-    3: [
-      {
-        'author': 'Rahul Sharma',
-        'avatar': 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=100',
-        'text': 'Brick wall performance! 🧤🔥',
-        'time': 'Yesterday',
-      },
-    ],
-  };
+  final Map<int, List<Map<String, dynamic>>> _postComments = {};
 
   void _showCreatePostDialog() {
     final textController = TextEditingController();

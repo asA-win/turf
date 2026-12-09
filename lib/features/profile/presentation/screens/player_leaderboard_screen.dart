@@ -41,12 +41,6 @@ class _PlayerLeaderboardScreenState extends ConsumerState<PlayerLeaderboardScree
     final userXp = (bookings.length * 150) + wallet.coins;
 
     final List<Map<String, dynamic>> players = [
-      {'name': 'Vikram Rathore', 'xp': 2850, 'isUser': false},
-      {'name': 'Aditya Verma', 'xp': 2450, 'isUser': false},
-      {'name': 'Sameer Khan', 'xp': 2100, 'isUser': false},
-      {'name': 'Rohan Nair', 'xp': 1850, 'isUser': false},
-      {'name': 'Karthik Menon', 'xp': 1620, 'isUser': false},
-      {'name': 'Farhan Qureshi', 'xp': 1400, 'isUser': false},
       {'name': userName, 'xp': userXp, 'isUser': true},
     ];
 

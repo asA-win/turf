@@ -164,6 +164,7 @@ async def run_auto_migrations():
                         ("city", "VARCHAR DEFAULT 'Bangalore'"),
                         ("banner_image", "VARCHAR"),
                         ("entry_fee", "FLOAT DEFAULT 0.0"),
+                        ("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"),
                         ("registered_teams_count", "INTEGER DEFAULT 0"),
                         ("end_date", "TIMESTAMP"),
                         ("registration_deadline", "TIMESTAMP"),

@@ -1,9 +1,11 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+import 'package:turf_app/core/services/session_manager.dart';
 import 'package:turf_app/core/theme/app_theme.dart';
 import 'package:turf_app/features/auth/presentation/controllers/user_provider.dart';
 import 'package:turf_app/features/tournament/data/tournament_repository.dart';
@@ -192,13 +194,18 @@ class _CreateTournamentScreenState extends ConsumerState<CreateTournamentScreen>
       return;
     }
 
-    final feeAmount = _isFreeEntry ? 0 : int.tryParse(_entryFeeController.text.trim()) ?? 0;
-    final prizeAmount = int.tryParse(_prizePoolController.text.trim()) ?? 50000;
+    final feeAmount = _isFreeEntry
+        ? 0.0
+        : (double.tryParse(_entryFeeController.text.trim().replaceAll(',', '')) ?? 0.0);
+    final prizeAmount =
+        double.tryParse(_prizePoolController.text.trim().replaceAll(',', '')) ?? 50000.0;
 
     final userProfile = ref.read(fetchUserProfileProvider).valueOrNull;
     final dio = ref.read(dioClientProvider);
 
     setState(() => _isSubmitting = true);
+
+    await SessionManager.ensureBackendToken(dio: dio);
 
     final payload = {
       'title': _nameController.text.trim(),
@@ -209,8 +216,8 @@ class _CreateTournamentScreenState extends ConsumerState<CreateTournamentScreen>
       'area': _selectedArea,
       'city': 'Bangalore',
       'banner_image': _bannerPresets[_selectedBannerIndex]['url']!,
-      'prize_pool': prizeAmount.toDouble(),
-      'entry_fee': feeAmount.toDouble(),
+      'prize_pool': prizeAmount,
+      'entry_fee': feeAmount,
       'total_teams': _totalSpots,
       'start_date': DateFormat('yyyy-MM-dd').format(_startDate),
       'end_date': DateFormat('yyyy-MM-dd').format(_endDate),
@@ -231,9 +238,13 @@ class _CreateTournamentScreenState extends ConsumerState<CreateTournamentScreen>
     } catch (e) {
       if (mounted) {
         setState(() => _isSubmitting = false);
+        String msg = 'Failed to publish tournament: $e';
+        if (e is DioException && e.response?.data is Map && e.response?.data['detail'] != null) {
+          msg = 'Failed to publish tournament: ${e.response!.data['detail']}';
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to publish tournament: $e'),
+            content: Text(msg),
             backgroundColor: Colors.redAccent,
           ),
         );

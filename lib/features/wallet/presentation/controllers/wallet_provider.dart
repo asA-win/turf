@@ -2,6 +2,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:turf_app/core/providers/api_client.dart';
+import 'package:turf_app/core/services/session_manager.dart';
+import 'package:turf_app/features/booking/data/repositories/payment_repository.dart';
 
 class WalletTopUpResult {
   final bool success;
@@ -111,20 +113,35 @@ class WalletNotifier extends StateNotifier<WalletState> {
     }
 
     try {
-      final dio = ref.read(dioClientProvider);
-      final response = await dio.post(
-        '/users/wallet/add-money',
-        queryParameters: {'amount': amount},
-      );
-      final newBalance = (response.data['balance'] as num?)?.toDouble();
-      final newCoins = (response.data['coins'] as num?)?.toInt();
-      if (newBalance != null) {
-        state = state.copyWith(balance: newBalance, coins: newCoins ?? state.coins);
+      await SessionManager.ensureBackendToken();
+      final payRepo = ref.read(paymentRepositoryProvider);
+      final initRes = await payRepo.initiateWalletTopup(amount: amount);
+      final provider = initRes['provider']?.toString() ?? '';
+      final paymentId = (initRes['payment_id'] as num?)?.toInt();
+
+      if (provider == 'test_simulation' && paymentId != null) {
+        await payRepo.simulatePayment(
+          paymentId: paymentId,
+          outcome: 'success',
+        );
+        await loadWallet();
+        return WalletTopUpResult(
+          success: true,
+          message: '₹${amount.toInt()} added to BYS Wallet (Test Mode)!',
+        );
       }
-      await loadWallet();
-      return WalletTopUpResult(
-        success: true,
-        message: '₹${amount.toInt()} added to BYS Wallet successfully!',
+
+      if (initRes['status']?.toString() == 'captured') {
+        await loadWallet();
+        return WalletTopUpResult(
+          success: true,
+          message: '₹${amount.toInt()} added to BYS Wallet successfully!',
+        );
+      }
+
+      return const WalletTopUpResult(
+        success: false,
+        message: 'Complete payment gateway verification to credit your wallet.',
       );
     } on DioException catch (e) {
       debugPrint('[TOPUP WALLET ERROR] $e');
@@ -134,7 +151,7 @@ class WalletNotifier extends StateNotifier<WalletState> {
         success: false,
         message: (detail != null && detail.isNotEmpty)
             ? detail
-            : 'Online wallet top-up is unavailable until payment gateway verification is active.',
+            : 'Unable to initiate wallet top-up right now.',
       );
     } catch (e) {
       debugPrint('[TOPUP WALLET ERROR] $e');

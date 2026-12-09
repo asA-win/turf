@@ -258,8 +258,7 @@ async def run_auto_migrations():
 
                 for tbl_name, additions in (
                     ("wallets", [("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"), ("updated_at", "TIMESTAMP")]),
-                    (
-                        "wallet_transactions",
+                        ("wallet_transactions",
                         [
                             ("balance_after", "NUMERIC(12,2)"),
                             ("currency", "VARCHAR(3) NOT NULL DEFAULT 'INR'"),
@@ -267,6 +266,26 @@ async def run_auto_migrations():
                             ("reference_type", "VARCHAR(32)"),
                             ("reference_id", "VARCHAR(128)"),
                             ("idempotency_key", "VARCHAR(128)"),
+                        ],
+                    ),
+                    (
+                        "tournament_registrations",
+                        [
+                            ("payment_status", "VARCHAR(32) NOT NULL DEFAULT 'not_required'"),
+                            ("paid_amount", "NUMERIC(12,2) NOT NULL DEFAULT 0"),
+                        ],
+                    ),
+                    (
+                        "offers",
+                        [
+                            ("code", "VARCHAR(64)"),
+                            ("max_discount_amount", "NUMERIC(12,2)"),
+                            ("valid_from", "TIMESTAMP"),
+                            ("valid_until", "TIMESTAMP"),
+                            ("usage_limit", "INTEGER"),
+                            ("used_count", "INTEGER NOT NULL DEFAULT 0"),
+                            ("per_user_limit", "INTEGER NOT NULL DEFAULT 1"),
+                            ("is_active", "BOOLEAN NOT NULL DEFAULT 1"),
                         ],
                     ),
                 ):
@@ -285,6 +304,7 @@ async def run_auto_migrations():
 
                 sqlite_new_table_statements = [
                     "CREATE INDEX IF NOT EXISTS ix_bookings_pass_code ON bookings (pass_code)",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_offers_code ON offers (code)",
                     """CREATE TABLE IF NOT EXISTS stock_holdings (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         user_id INTEGER NOT NULL REFERENCES users(id),
@@ -388,6 +408,7 @@ async def run_auto_migrations():
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS city VARCHAR DEFAULT 'Bangalore'",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS banner_image VARCHAR",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS entry_fee FLOAT DEFAULT 0.0",
+                "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS currency VARCHAR(3) NOT NULL DEFAULT 'INR'",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS registered_teams_count INTEGER DEFAULT 0",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS end_date TIMESTAMP",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS registration_deadline TIMESTAMP",
@@ -398,6 +419,17 @@ async def run_auto_migrations():
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS fixtures_generated BOOLEAN DEFAULT FALSE",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
                 "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS payment_status VARCHAR(32) NOT NULL DEFAULT 'not_required'",
+                "ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(12,2) NOT NULL DEFAULT 0",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS code VARCHAR(64)",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS max_discount_amount NUMERIC(12,2)",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS valid_from TIMESTAMP",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS valid_until TIMESTAMP",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS usage_limit INTEGER",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS used_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS per_user_limit INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE offers ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE",
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_offers_code ON offers (code)",
                 """CREATE TABLE IF NOT EXISTS direct_messages (
                     id SERIAL PRIMARY KEY,
                     room_id VARCHAR NOT NULL,

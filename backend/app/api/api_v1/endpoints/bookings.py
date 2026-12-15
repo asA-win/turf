@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from decimal import Decimal
 import math
 import re
 from typing import List, Optional
@@ -19,6 +20,15 @@ from app.core.security import (
     sqlite_tx_guard,
 )
 from app.core.websocket_manager import ws_manager
+from app.services.booking_availability import (
+    calculate_duration_base_amount,
+    ensure_window_available,
+    format_duration_label,
+    get_overlapping_slots,
+    resolve_booking_window,
+    sync_slots_for_bookings,
+    validate_duration_minutes,
+)
 from app.services.payment_orchestrator import process_booking_cancellation_and_refund
 from app.db.models import Booking, Slot, Turf, User
 from app.db.session import get_db
@@ -35,11 +45,23 @@ _VALID_BOOKING_TYPES = {"full", "join"}
 _VALID_RESPOND_ACTIONS = {"accept", "decline"}
 
 
+def _effective_booking_bounds(
+    booking: Booking,
+    slot: Optional[Slot],
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    b_start = booking.start_time or (slot.start_time if slot else None)
+    b_end = booking.end_time or (
+        b_start + timedelta(minutes=int(booking.duration_minutes or 60)) if b_start else None
+    )
+    return b_start, b_end
+
+
 def _serialize_booking(
     booking: Booking,
     turf: Optional[Turf] = None,
     slot: Optional[Slot] = None,
 ) -> dict:
+    b_start, b_end = _effective_booking_bounds(booking, slot)
     return {
         "id": booking.id,
         "user_id": booking.user_id,
@@ -47,8 +69,15 @@ def _serialize_booking(
         "slot_id": booking.slot_id,
         "booking_type": booking.booking_type or "full",
         "booking_date": booking.booking_date,
-        "total_price": booking.total_price,
+        "start_time": b_start,
+        "end_time": b_end,
+        "total_price": float(booking.total_price or 0),
         "status": booking.status or "confirmed",
+        "payment_status": booking.payment_status or "pending",
+        "payment_method": booking.payment_method,
+        "refund_status": booking.refund_status or "none",
+        "commission_amount": float(booking.commission_amount or 0),
+        "owner_share_amount": float(booking.owner_share_amount or 0),
         "duration_minutes": booking.duration_minutes or 60,
         "player_count": booking.player_count or 1,
         "extras": booking.extras,
@@ -57,8 +86,8 @@ def _serialize_booking(
         "turf_name": turf.name if turf else None,
         "turf_location": turf.location if turf else None,
         "turf_image_url": turf.image_url if turf else None,
-        "slot_start_time": slot.start_time if slot else None,
-        "slot_end_time": slot.end_time if slot else None,
+        "slot_start_time": b_start,
+        "slot_end_time": b_end,
         "turf": TurfSchema.model_validate(turf) if turf else None,
         "slot": SlotSchema.model_validate(slot) if slot else None,
     }
@@ -75,7 +104,9 @@ class ManualWalkInBookingRequest(BaseModel):
     slot_time: str
     date: Optional[str] = None
     sport: str = "Football"
-    amount: float = 1200.0
+    amount: Optional[float] = None
+    duration_minutes: int = 60
+    start_time: Optional[datetime] = None
     payment_mode: str = "Cash Collected"
 
 
@@ -348,10 +379,12 @@ async def get_booking_requests(
     rows = result.all()
     requests = []
     for booking, slot, turf, b_user in rows:
+        b_start, b_end = _effective_booking_bounds(booking, slot)
         slot_str = "Evening Slot"
-        if slot and slot.start_time and slot.end_time:
-            slot_str = f"{slot.start_time.strftime('%I:%M %p')} - {slot.end_time.strftime('%I:%M %p')}"
-        booking_dt = slot.start_time if (slot and slot.start_time) else booking.booking_date
+        if b_start and b_end:
+            slot_str = f"{b_start.strftime('%I:%M %p')} - {b_end.strftime('%I:%M %p')}"
+        booking_dt = b_start if b_start else booking.booking_date
+        duration_mins = booking.duration_minutes or 60
         requests.append({
             "id": booking.id,
             "name": (b_user.full_name or b_user.email) if b_user else "Player",
@@ -360,17 +393,25 @@ async def get_booking_requests(
             "turf_id": booking.turf_id,
             "slot_id": booking.slot_id,
             "slot": slot_str,
-            "slot_start_time": slot.start_time.isoformat() if slot and slot.start_time else None,
-            "slot_end_time": slot.end_time.isoformat() if slot and slot.end_time else None,
+            "start_time": b_start.isoformat() if b_start else None,
+            "end_time": b_end.isoformat() if b_end else None,
+            "slot_start_time": b_start.isoformat() if b_start else None,
+            "slot_end_time": b_end.isoformat() if b_end else None,
             "date": booking_dt.strftime("%Y-%m-%d") if booking_dt else None,
             "sport": "Football",
             "price": f"₹{int(booking.total_price)}",
-            "amount": booking.total_price,
+            "amount": float(booking.total_price or 0),
             "players": f"{booking.player_count or (slot.capacity if slot else 10)} Players",
             "player_count": booking.player_count or 1,
-            "duration_minutes": booking.duration_minutes or 60,
+            "duration_minutes": duration_mins,
+            "duration_label": format_duration_label(duration_mins),
             "extras": booking.extras,
             "status": booking.status or "confirmed",
+            "payment_status": booking.payment_status or "pending",
+            "payment_method": booking.payment_method,
+            "refund_status": booking.refund_status or "none",
+            "commission_amount": float(booking.commission_amount or 0),
+            "owner_share_amount": float(booking.owner_share_amount or 0),
             "booking_type": booking.booking_type or "full",
             "pass_code": booking.pass_code,
             "is_checked_in": booking.checked_in_at is not None,
@@ -437,12 +478,13 @@ async def _perform_check_in(
         slot = (await db.execute(select(Slot).filter(Slot.id == booking.slot_id))).scalar_one_or_none()
         b_user = (await db.execute(select(User).filter(User.id == booking.user_id))).scalar_one_or_none()
 
+    b_start, b_end = _effective_booking_bounds(booking, slot)
     slot_str = (
-        f"{slot.start_time.strftime('%I:%M %p')} - {slot.end_time.strftime('%I:%M %p')}"
-        if slot and slot.start_time and slot.end_time
+        f"{b_start.strftime('%I:%M %p')} - {b_end.strftime('%I:%M %p')}"
+        if b_start and b_end
         else "Confirmed Slot"
     )
-    booking_dt = slot.start_time if (slot and slot.start_time) else booking.booking_date
+    booking_dt = b_start if b_start else booking.booking_date
 
     await ws_manager.broadcast_booking_update(
         {
@@ -516,7 +558,7 @@ async def respond_booking_request(
         raise HTTPException(status_code=400, detail="Invalid booking_id.")
 
     is_sqlite = is_sqlite_session(db)
-    slot_broadcast = None
+    slot_broadcasts: list[dict] = []
 
     async with sqlite_tx_guard(db, "bookings"):
         booking_stmt = select(Booking).filter(Booking.id == booking_id)
@@ -539,32 +581,40 @@ async def respond_booking_request(
 
         new_status = "confirmed" if action == "accept" else "declined"
         booking.status = new_status
+        await db.flush()
 
         if action == "decline":
-            slot_stmt = select(Slot).filter(Slot.id == booking.slot_id)
-            if not is_sqlite:
-                slot_stmt = slot_stmt.with_for_update()
-            slot = (await db.execute(slot_stmt)).scalar_one_or_none()
-            if slot:
-                if booking.booking_type in ("full", "walk_in"):
-                    slot.is_booked = False
-                    slot.current_bookings = 0
-                else:
-                    slot.current_bookings = max(0, int(slot.current_bookings or 0) - 1)
-                    slot.is_booked = False
-                slot_broadcast = {
-                    "type": "slot_released",
-                    "slot_id": booking.slot_id,
-                    "turf_id": booking.turf_id,
-                    "is_booked": slot.is_booked,
-                    "current_bookings": slot.current_bookings,
-                    "capacity": slot.capacity,
-                }
+            slot = (await db.execute(select(Slot).filter(Slot.id == booking.slot_id))).scalar_one_or_none()
+            b_start, b_end = _effective_booking_bounds(booking, slot)
+            target_slots = (
+                await get_overlapping_slots(
+                    db,
+                    turf_id=booking.turf_id,
+                    start_dt=b_start,
+                    end_dt=b_end,
+                    for_update=True,
+                )
+                if b_start and b_end
+                else ([slot] if slot else [])
+            )
+            if target_slots:
+                await sync_slots_for_bookings(db, turf_id=booking.turf_id, slots=target_slots)
+                for s in target_slots:
+                    slot_broadcasts.append({
+                        "type": "slot_released",
+                        "slot_id": s.id,
+                        "turf_id": booking.turf_id,
+                        "is_booked": s.is_booked,
+                        "current_bookings": s.current_bookings,
+                        "capacity": s.capacity,
+                        "start_time": s.start_time.isoformat() if s.start_time else None,
+                        "end_time": s.end_time.isoformat() if s.end_time else None,
+                    })
 
         await db.commit()
 
-    if slot_broadcast:
-        await ws_manager.broadcast(f"slots_{booking.turf_id}", slot_broadcast)
+    for sb in slot_broadcasts:
+        await ws_manager.broadcast(f"slots_{booking.turf_id}", sb)
 
     await ws_manager.broadcast_booking_request_for_turf(
         booking.turf_id,
@@ -615,7 +665,8 @@ async def create_manual_walkin_booking(
             status_code=400,
             detail="Valid customer_name, customer_phone (>=8 digits), and slot_time are required.",
         )
-    if not math.isfinite(req.amount) or req.amount <= 0 or req.amount > 500000:
+    validate_duration_minutes(req.duration_minutes)
+    if req.amount is not None and (not math.isfinite(req.amount) or req.amount <= 0 or req.amount > 500000):
         raise HTTPException(status_code=400, detail="Amount must be between 0 and 500000.")
 
     is_sqlite = is_sqlite_session(db)
@@ -684,44 +735,68 @@ async def create_manual_walkin_booking(
                 status_code=404,
                 detail=f"No slot matching '{clean_slot_time}' found for {target_date.isoformat()}.",
             )
-        if matched_slot.is_booked or (matched_slot.current_bookings or 0) > 0:
-            raise HTTPException(status_code=400, detail="Selected slot is already booked.")
-        if matched_slot.locked_until and matched_slot.locked_until > now:
-            raise HTTPException(status_code=400, detail="Selected slot is currently locked or blocked.")
 
-        matched_slot.is_booked = True
-        matched_slot.current_bookings = matched_slot.capacity or 1
+        b_start, b_end = resolve_booking_window(matched_slot, req.duration_minutes, req.start_time)
+        overlapping_slots = await ensure_window_available(
+            db,
+            turf_id=req.turf_id,
+            start_dt=b_start,
+            end_dt=b_end,
+            user_id=None,
+            booking_type="walk_in",
+            base_slot=matched_slot,
+            for_update=True,
+            lock_conflict_status=400,
+        )
         available_slot = matched_slot
+
+        computed_amount = float(
+            calculate_duration_base_amount(
+                price_per_hour=Decimal(str(turf.price_per_hour or 0)),
+                duration_minutes=req.duration_minutes,
+            )
+        )
+        final_amount = float(req.amount) if req.amount is not None else computed_amount
 
         new_booking = Booking(
             user_id=customer.id,
             turf_id=req.turf_id,
             slot_id=available_slot.id,
-            total_price=float(req.amount),
-            base_amount=float(req.amount),
+            start_time=b_start,
+            end_time=b_end,
+            duration_minutes=req.duration_minutes,
+            total_price=final_amount,
+            base_amount=final_amount,
             commission_rate=0,
             commission_amount=0,
-            owner_share_amount=float(req.amount),
+            owner_share_amount=final_amount,
             payment_status="walk_in_paid",
             payment_method=(req.payment_mode or "cash").strip(),
             status="confirmed",
             booking_type="walk_in",
-            booking_date=available_slot.start_time or now,
+            booking_date=b_start,
         )
         db.add(new_booking)
         await db.flush()
         new_booking.pass_code = _generate_pass_code(new_booking.id)
+        await sync_slots_for_bookings(db, turf_id=req.turf_id, slots=overlapping_slots)
         await db.commit()
         await db.refresh(new_booking)
 
-    await ws_manager.broadcast(f"slots_{req.turf_id}", {
-        "type": "slot_booked",
-        "slot_id": available_slot.id,
-        "turf_id": req.turf_id,
-        "is_booked": True,
-        "current_bookings": available_slot.current_bookings,
-        "capacity": available_slot.capacity,
-    })
+    slot_range_str = f"{b_start.strftime('%I:%M %p')} - {b_end.strftime('%I:%M %p')}"
+    for s in overlapping_slots:
+        await ws_manager.broadcast(f"slots_{req.turf_id}", {
+            "type": "slot_booked",
+            "slot_id": s.id,
+            "turf_id": req.turf_id,
+            "booking_id": new_booking.id,
+            "is_booked": s.is_booked,
+            "current_bookings": s.current_bookings,
+            "capacity": s.capacity,
+            "start_time": b_start.isoformat(),
+            "end_time": b_end.isoformat(),
+            "duration_minutes": req.duration_minutes,
+        })
     await ws_manager.broadcast_booking_request_for_turf(
         req.turf_id,
         turf.owner_id,
@@ -731,9 +806,15 @@ async def create_manual_walkin_booking(
             "name": f"{clean_name} (Walk-in)",
             "turf_id": req.turf_id,
             "turf_name": turf.name,
-            "slot": clean_slot_time,
+            "slot": slot_range_str,
+            "start_time": b_start.isoformat(),
+            "end_time": b_end.isoformat(),
+            "duration_minutes": req.duration_minutes,
+            "duration_label": format_duration_label(req.duration_minutes),
             "sport": req.sport,
-            "price": f"₹{int(req.amount)}",
+            "price": f"₹{int(final_amount)}",
+            "amount": final_amount,
+            "payment_status": "walk_in_paid",
             "status": "confirmed",
         },
     )
@@ -742,6 +823,9 @@ async def create_manual_walkin_booking(
             "type": "booking_created",
             "booking_id": new_booking.id,
             "turf_id": req.turf_id,
+            "start_time": b_start.isoformat(),
+            "end_time": b_end.isoformat(),
+            "duration_minutes": req.duration_minutes,
         },
         target_user_ids=[customer.id],
         owner_id=turf.owner_id,
@@ -758,9 +842,14 @@ async def create_manual_walkin_booking(
             "turf_name": turf.name,
             "customer_name": clean_name,
             "customer_phone": clean_phone,
-            "slot_time": clean_slot_time,
+            "slot_time": slot_range_str,
+            "start_time": b_start.isoformat(),
+            "end_time": b_end.isoformat(),
+            "duration_minutes": req.duration_minutes,
+            "duration_label": format_duration_label(req.duration_minutes),
             "sport": req.sport,
-            "amount": req.amount,
+            "amount": final_amount,
+            "payment_status": "walk_in_paid",
             "status": "confirmed",
         },
     }

@@ -108,8 +108,15 @@ class Booking(BookingBase):
     id: int
     user_id: int
     booking_date: datetime
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
     total_price: float
     status: str
+    payment_status: Optional[str] = None
+    payment_method: Optional[str] = None
+    refund_status: Optional[str] = None
+    commission_amount: Optional[float] = None
+    owner_share_amount: Optional[float] = None
     pass_code: Optional[str] = None
     checked_in_at: Optional[datetime] = None
     turf_name: Optional[str] = None

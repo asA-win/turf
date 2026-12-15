@@ -1,7 +1,7 @@
 import csv
 import io
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
@@ -22,9 +22,12 @@ from app.db.models import (
     Payment,
     Payout,
     Refund,
+    Slot,
+    Turf,
     User,
 )
 from app.db.session import get_db
+from app.services.booking_availability import format_duration_label
 from app.services.payment_gateway import GatewayError, get_payment_gateway
 
 router = APIRouter()
@@ -121,16 +124,32 @@ async def admin_list_transactions(
     current_user: dict = Depends(get_current_user),
 ):
     await _require_admin(db, current_user)
-    query = select(Payment).order_by(Payment.created_at.desc())
+    query = (
+        select(Payment, Booking, Slot, Turf, User)
+        .outerjoin(Booking, Payment.booking_id == Booking.id)
+        .outerjoin(Slot, Booking.slot_id == Slot.id)
+        .outerjoin(Turf, Booking.turf_id == Turf.id)
+        .outerjoin(User, Payment.user_id == User.id)
+        .order_by(Payment.created_at.desc())
+    )
     if status:
         query = query.filter(Payment.status == status)
     if purpose:
         query = query.filter(Payment.purpose == purpose)
-    payments = (await db.execute(query.limit(200))).scalars().all()
-    return [
-        {
+    rows = (await db.execute(query.limit(200))).all()
+    results = []
+    for p, b, s, t, u in rows:
+        b_start = (b.start_time or (s.start_time if s else None)) if b else None
+        b_end = (
+            (b.end_time or (b_start + timedelta(minutes=int(b.duration_minutes or 60)) if b_start else None))
+            if b
+            else None
+        )
+        dur_mins = (b.duration_minutes or 60) if b else None
+        results.append({
             "id": p.id,
             "user_id": p.user_id,
+            "customer_name": (u.full_name or u.email) if u else None,
             "booking_id": p.booking_id,
             "tournament_registration_id": p.tournament_registration_id,
             "purpose": p.purpose,
@@ -146,9 +165,17 @@ async def admin_list_transactions(
             "failure_reason": p.failure_reason,
             "paid_at": p.paid_at.isoformat() if p.paid_at else None,
             "created_at": p.created_at.isoformat() if p.created_at else None,
-        }
-        for p in payments
-    ]
+            "turf_name": t.name if t else None,
+            "booking_start_time": b_start.isoformat() if b_start else None,
+            "booking_end_time": b_end.isoformat() if b_end else None,
+            "duration_minutes": dur_mins,
+            "duration_label": format_duration_label(dur_mins) if dur_mins else None,
+            "booking_status": b.status if b else None,
+            "refund_status": b.refund_status if b else None,
+            "commission_amount": float(b.commission_amount or 0) if b else None,
+            "owner_share_amount": float(b.owner_share_amount or 0) if b else None,
+        })
+    return results
 
 
 @router.get("/commission-configs")

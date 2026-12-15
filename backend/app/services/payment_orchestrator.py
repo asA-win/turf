@@ -24,6 +24,14 @@ from app.db.models import (
     TournamentRegistration,
     Turf,
 )
+from app.services.booking_availability import (
+    calculate_duration_base_amount,
+    ensure_window_available,
+    format_duration_label,
+    get_overlapping_slots,
+    resolve_booking_window,
+    sync_slots_for_bookings,
+)
 from app.services.commission_service import (
     calculate_booking_financials,
     get_effective_commission_policy,
@@ -52,6 +60,7 @@ async def initiate_booking_payment(
     slot_id: int,
     booking_type: str = "full",
     duration_minutes: int = 60,
+    start_time: Optional[datetime] = None,
     player_count: int = 1,
     extras: Optional[str] = None,
     coupon_code: Optional[str] = None,
@@ -100,28 +109,34 @@ async def initiate_booking_payment(
             raise HTTPException(status_code=404, detail="Slot not found for this turf")
 
         now = datetime.utcnow()
-        if slot.is_blocked or (slot.locked_until and slot.locked_until > now + timedelta(hours=1)):
-            raise HTTPException(status_code=400, detail="Slot is blocked by the venue owner")
-        if slot.is_booked:
-            raise HTTPException(status_code=400, detail="Slot is already booked")
-        if booking_type == "full" and (slot.current_bookings or 0) > 0:
-            raise HTTPException(status_code=400, detail="Slot already has active bookings")
-        if slot.locked_until and slot.locked_until > now and slot.locked_by != user_id:
-            raise HTTPException(status_code=409, detail="Slot is currently locked by another user")
+        start_dt, end_dt = resolve_booking_window(slot, duration_minutes, start_time)
+        overlapping_slots = await ensure_window_available(
+            db,
+            turf_id=turf_id,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            user_id=user_id,
+            booking_type=booking_type,
+            base_slot=slot,
+            for_update=True,
+        )
 
-        # 3. Lock slot for 10 minutes
-        slot.locked_until = now + timedelta(minutes=10)
-        slot.locked_by = user_id
-        db.add(slot)
+        # 3. Lock all overlapping slots for 10 minutes
+        lock_expiry = now + timedelta(minutes=10)
+        for s in overlapping_slots:
+            s.locked_until = lock_expiry
+            s.locked_by = user_id
+            db.add(s)
 
         # 4. Calculate server-side base amount
         hourly = Decimal(str(turf.price_per_hour or 0))
-        hours = Decimal(str(max(30, duration_minutes))) / Decimal("60")
-        if booking_type == "join":
-            cap = Decimal(str(max(1, slot.capacity or 1)))
-            base_amount = _q((hourly / cap) * Decimal(str(max(1, player_count))) * hours)
-        else:
-            base_amount = _q(hourly * hours)
+        base_amount = calculate_duration_base_amount(
+            price_per_hour=hourly,
+            duration_minutes=duration_minutes,
+            booking_type=booking_type,
+            slot_capacity=slot.capacity or 1,
+            player_count=player_count,
+        )
 
         # 5. Validate coupon if provided
         discount_amount = Decimal("0.00")
@@ -156,6 +171,9 @@ async def initiate_booking_payment(
             user_id=user_id,
             turf_id=turf_id,
             slot_id=slot_id,
+            booking_date=start_dt,
+            start_time=start_dt,
+            end_time=end_dt,
             total_price=breakdown.final_payable_amount,
             currency=breakdown.currency,
             base_amount=breakdown.base_amount,
@@ -243,14 +261,27 @@ async def initiate_booking_payment(
             await db.flush()
             allocation.payment_id = payment.id
 
-            await _finalize_booking_confirmation(db, booking=booking, slot=slot, allocation=allocation, turf=turf, payment_method="wallet")
+            await _finalize_booking_confirmation(
+                db,
+                booking=booking,
+                slot=slot,
+                allocation=allocation,
+                turf=turf,
+                payment_method="wallet",
+                overlapping_slots=overlapping_slots,
+            )
             await db.commit()
             wallet_captured = True
         else:
             wallet_captured = False
 
     if wallet_captured:
-        await _emit_booking_confirmed_events(booking=booking, slot=slot, turf=turf)
+        await _emit_booking_confirmed_events(
+            booking=booking,
+            slot=slot,
+            turf=turf,
+            overlapping_slots=overlapping_slots,
+        )
         return {
             "payment_id": payment.id,
             "booking_id": booking.id,
@@ -263,6 +294,9 @@ async def initiate_booking_payment(
             "status": "captured",
             "booking_status": booking.status,
             "pass_code": booking.pass_code,
+            "start_time": start_dt.isoformat(),
+            "end_time": end_dt.isoformat(),
+            "duration_minutes": duration_minutes,
             "checkout_key": None,
         }
 
@@ -313,10 +347,20 @@ async def initiate_booking_payment(
     ))
     await db.commit()
 
-    await ws_manager.broadcast(
-        f"slots_{turf_id}",
-        {"type": "slot_locked", "slot_id": slot.id, "turf_id": turf_id, "locked_by": user_id},
-    )
+    for s in overlapping_slots:
+        await ws_manager.broadcast(
+            f"slots_{turf_id}",
+            {
+                "type": "slot_locked",
+                "slot_id": s.id,
+                "turf_id": turf_id,
+                "locked_by": user_id,
+                "locked_until": s.locked_until.isoformat() if s.locked_until else None,
+                "start_time": start_dt.isoformat(),
+                "end_time": end_dt.isoformat(),
+                "duration_minutes": duration_minutes,
+            },
+        )
 
     return {
         "payment_id": payment.id,
@@ -329,6 +373,9 @@ async def initiate_booking_payment(
         "currency": payment.currency,
         "status": payment.status,
         "booking_status": booking.status,
+        "start_time": start_dt.isoformat(),
+        "end_time": end_dt.isoformat(),
+        "duration_minutes": duration_minutes,
         "checkout_key": order_res.checkout_key,
     }
 
@@ -341,7 +388,8 @@ async def _finalize_booking_confirmation(
     allocation: Optional[BookingAllocation],
     turf: Optional[Turf],
     payment_method: str,
-) -> None:
+    overlapping_slots: Optional[list[Slot]] = None,
+) -> list[Slot]:
     if booking.offer_id:
         offer_res = await db.execute(select(Offer).filter(Offer.id == booking.offer_id))
         offer = offer_res.scalar_one_or_none()
@@ -355,47 +403,87 @@ async def _finalize_booking_confirmation(
             discount_amount=booking.discount_amount or Decimal("0.00"),
         ))
 
-    if booking.booking_type == "join":
-        slot.current_bookings = (slot.current_bookings or 0) + max(1, booking.player_count or 1)
-        if slot.current_bookings >= (slot.capacity or 1):
-            slot.is_booked = True
-    else:
-        slot.is_booked = True
-        slot.current_bookings = slot.capacity or 1
-    slot.locked_until = None
-    slot.locked_by = None
-    db.add(slot)
-
     if not booking.pass_code:
         booking.pass_code = f"BYS-{secrets.token_hex(3).upper()}"
     booking.status = "confirmed"
     booking.payment_status = "paid"
     booking.payment_method = payment_method
     db.add(booking)
+    await db.flush()
+
+    b_start = booking.start_time or (slot.start_time if slot else None)
+    b_end = booking.end_time or (
+        b_start + timedelta(minutes=int(booking.duration_minutes or 60)) if b_start else None
+    )
+    target_slots = overlapping_slots
+    if target_slots is None and b_start and b_end:
+        target_slots = await get_overlapping_slots(
+            db,
+            turf_id=booking.turf_id,
+            start_dt=b_start,
+            end_dt=b_end,
+            for_update=True,
+        )
+    if not target_slots and slot:
+        target_slots = [slot]
+
+    if target_slots:
+        await sync_slots_for_bookings(db, turf_id=booking.turf_id, slots=target_slots)
 
     if allocation:
         allocation.settlement_status = "available"
         db.add(allocation)
 
+    return target_slots or []
+
 
 async def _emit_booking_confirmed_events(
     *,
     booking: Booking,
-    slot: Slot,
+    slot: Optional[Slot],
     turf: Optional[Turf],
+    overlapping_slots: Optional[list[Slot]] = None,
 ) -> None:
-    await ws_manager.broadcast(
-        f"slots_{booking.turf_id}",
-        {"type": "slot_booked", "slot_id": slot.id, "turf_id": booking.turf_id, "booking_id": booking.id},
+    b_start = booking.start_time or (slot.start_time if slot else None)
+    b_end = booking.end_time or (
+        b_start + timedelta(minutes=int(booking.duration_minutes or 60)) if b_start else None
     )
+    slot_range_str = (
+        f"{b_start.strftime('%I:%M %p')} - {b_end.strftime('%I:%M %p')}"
+        if b_start and b_end
+        else "Confirmed Slot"
+    )
+    slots_to_broadcast = overlapping_slots or ([slot] if slot else [])
+    for s in slots_to_broadcast:
+        await ws_manager.broadcast(
+            f"slots_{booking.turf_id}",
+            {
+                "type": "slot_booked",
+                "slot_id": s.id,
+                "turf_id": booking.turf_id,
+                "booking_id": booking.id,
+                "is_booked": s.is_booked,
+                "current_bookings": s.current_bookings,
+                "capacity": s.capacity,
+                "start_time": b_start.isoformat() if b_start else None,
+                "end_time": b_end.isoformat() if b_end else None,
+                "duration_minutes": booking.duration_minutes or 60,
+            },
+        )
     await ws_manager.broadcast_booking_request_for_turf(
         booking.turf_id,
         turf.owner_id if turf else None,
         {
             "type": "new_booking_request",
             "booking_id": booking.id,
+            "id": booking.id,
             "turf_id": booking.turf_id,
             "turf_name": turf.name if turf else "Turf",
+            "slot": slot_range_str,
+            "start_time": b_start.isoformat() if b_start else None,
+            "end_time": b_end.isoformat() if b_end else None,
+            "duration_minutes": booking.duration_minutes or 60,
+            "duration_label": format_duration_label(booking.duration_minutes or 60),
             "status": booking.status,
             "payment_status": booking.payment_status,
             "amount": float(booking.total_price or 0),
@@ -406,6 +494,9 @@ async def _emit_booking_confirmed_events(
             "type": "booking_confirmed",
             "booking_id": booking.id,
             "turf_id": booking.turf_id,
+            "start_time": b_start.isoformat() if b_start else None,
+            "end_time": b_end.isoformat() if b_end else None,
+            "duration_minutes": booking.duration_minutes or 60,
             "status": booking.status,
             "payment_status": booking.payment_status,
         },
@@ -420,6 +511,9 @@ async def _emit_booking_confirmed_events(
             "booking_id": booking.id,
             "status": "confirmed",
             "pass_code": booking.pass_code,
+            "start_time": b_start.isoformat() if b_start else None,
+            "end_time": b_end.isoformat() if b_end else None,
+            "duration_minutes": booking.duration_minutes or 60,
         },
     )
 
@@ -514,7 +608,7 @@ async def confirm_payment_from_gateway(
                         max(Decimal("0.00"), Decimal(str(allocation.owner_gross_share)) - allocation.owner_fee_deduction)
                     )
                     booking.owner_share_amount = allocation.owner_net_earnings
-            await _finalize_booking_confirmation(
+            confirmed_slots = await _finalize_booking_confirmation(
                 db,
                 booking=booking,
                 slot=slot,
@@ -523,7 +617,12 @@ async def confirm_payment_from_gateway(
                 payment_method=gw_payment.method or payment.provider,
             )
             await db.commit()
-            await _emit_booking_confirmed_events(booking=booking, slot=slot, turf=turf)
+            await _emit_booking_confirmed_events(
+                booking=booking,
+                slot=slot,
+                turf=turf,
+                overlapping_slots=confirmed_slots,
+            )
             return payment
 
     elif payment.purpose == "tournament" and payment.tournament_registration_id:
@@ -607,17 +706,43 @@ async def fail_payment_and_release(
             db.add(booking)
             slot_res = await db.execute(select(Slot).filter(Slot.id == booking.slot_id))
             slot = slot_res.scalar_one_or_none()
-            if slot and slot.locked_by == booking.user_id and not slot.is_booked:
-                slot.locked_until = None
-                slot.locked_by = None
-                db.add(slot)
-                await db.commit()
+            b_start = booking.start_time or (slot.start_time if slot else None)
+            b_end = booking.end_time or (
+                b_start + timedelta(minutes=int(booking.duration_minutes or 60)) if b_start else None
+            )
+            target_slots = (
+                await get_overlapping_slots(
+                    db,
+                    turf_id=booking.turf_id,
+                    start_dt=b_start,
+                    end_dt=b_end,
+                    for_update=True,
+                )
+                if b_start and b_end
+                else ([slot] if slot else [])
+            )
+            released_slots = []
+            for s in target_slots:
+                if s and s.locked_by == booking.user_id and not s.is_booked:
+                    s.locked_until = None
+                    s.locked_by = None
+                    db.add(s)
+                    released_slots.append(s)
+            await db.commit()
+            for s in released_slots:
                 await ws_manager.broadcast(
                     f"slots_{booking.turf_id}",
-                    {"type": "slot_released", "slot_id": slot.id, "turf_id": booking.turf_id},
+                    {
+                        "type": "slot_released",
+                        "slot_id": s.id,
+                        "turf_id": booking.turf_id,
+                        "is_booked": s.is_booked,
+                        "current_bookings": s.current_bookings,
+                        "capacity": s.capacity,
+                        "start_time": s.start_time.isoformat() if s.start_time else None,
+                        "end_time": s.end_time.isoformat() if s.end_time else None,
+                    },
                 )
-            else:
-                await db.commit()
         else:
             await db.commit()
     elif payment.tournament_registration_id:
@@ -665,12 +790,17 @@ async def process_booking_cancellation_and_refund(
     turf = turf_res.scalar_one_or_none()
 
     now = datetime.utcnow()
+    b_start = booking.start_time or (slot.start_time if slot else None)
+    b_end = booking.end_time or (
+        b_start + timedelta(minutes=int(booking.duration_minutes or 60)) if b_start else None
+    )
+
     # Cancellation policy: >= 12h -> 100%, 2h..12h -> 50%, < 2h -> 0% (unless owner/admin forces full refund)
     refund_pct = Decimal("0.00")
     if force_full_refund:
         refund_pct = Decimal("100.00")
-    elif slot and slot.start_time:
-        hours_until = (slot.start_time - now).total_seconds() / 3600.0
+    elif b_start:
+        hours_until = (b_start - now).total_seconds() / 3600.0
         if hours_until >= 12.0:
             refund_pct = Decimal("100.00")
         elif hours_until >= 2.0:
@@ -678,22 +808,27 @@ async def process_booking_cancellation_and_refund(
         else:
             refund_pct = Decimal("0.00")
 
-    # Release slot
-    if slot:
-        if booking.booking_type == "join":
-            slot.current_bookings = max(0, (slot.current_bookings or 0) - max(1, booking.player_count or 1))
-            if slot.current_bookings < (slot.capacity or 1):
-                slot.is_booked = False
-        else:
-            slot.is_booked = False
-            slot.current_bookings = 0
-        slot.locked_until = None
-        slot.locked_by = None
-        db.add(slot)
-
     booking.status = "cancelled"
     booking.cancellation_reason = (reason or "").strip()[:255] or None
     booking.cancelled_at = now
+    db.add(booking)
+    await db.flush()
+
+    # Release all overlapping slots no longer covered by another confirmed booking
+    released_slots = []
+    if b_start and b_end:
+        released_slots = await get_overlapping_slots(
+            db,
+            turf_id=booking.turf_id,
+            start_dt=b_start,
+            end_dt=b_end,
+            for_update=True,
+        )
+    elif slot:
+        released_slots = [slot]
+
+    if released_slots:
+        await sync_slots_for_bookings(db, turf_id=booking.turf_id, slots=released_slots)
 
     refund_record: Optional[Refund] = None
     pay_res = await db.execute(
@@ -795,16 +930,28 @@ async def process_booking_cancellation_and_refund(
     db.add(booking)
     await db.commit()
 
-    if slot:
+    for s in released_slots:
         await ws_manager.broadcast(
             f"slots_{booking.turf_id}",
-            {"type": "slot_released", "slot_id": slot.id, "turf_id": booking.turf_id},
+            {
+                "type": "slot_released",
+                "slot_id": s.id,
+                "turf_id": booking.turf_id,
+                "is_booked": s.is_booked,
+                "current_bookings": s.current_bookings,
+                "capacity": s.capacity,
+                "start_time": s.start_time.isoformat() if s.start_time else None,
+                "end_time": s.end_time.isoformat() if s.end_time else None,
+            },
         )
     await ws_manager.broadcast_booking_update(
         {
             "type": "booking_cancelled",
             "booking_id": booking.id,
             "turf_id": booking.turf_id,
+            "start_time": b_start.isoformat() if b_start else None,
+            "end_time": b_end.isoformat() if b_end else None,
+            "duration_minutes": booking.duration_minutes or 60,
             "refund_status": booking.refund_status,
         },
         target_user_ids=[booking.user_id],
@@ -818,6 +965,9 @@ async def process_booking_cancellation_and_refund(
             "type": "booking_cancelled",
             "booking_id": booking.id,
             "turf_id": booking.turf_id,
+            "start_time": b_start.isoformat() if b_start else None,
+            "end_time": b_end.isoformat() if b_end else None,
+            "duration_minutes": booking.duration_minutes or 60,
             "refund_status": booking.refund_status,
         },
     )

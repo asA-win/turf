@@ -223,6 +223,8 @@ async def run_auto_migrations():
                     booking_cols_res = await conn.execute(text("PRAGMA table_info(bookings)"))
                     booking_cols = {row[1] for row in booking_cols_res.fetchall()}
                     booking_additions = [
+                        ("start_time", "TIMESTAMP"),
+                        ("end_time", "TIMESTAMP"),
                         ("duration_minutes", "INTEGER DEFAULT 60"),
                         ("player_count", "INTEGER DEFAULT 1"),
                         ("extras", "TEXT"),
@@ -304,6 +306,10 @@ async def run_auto_migrations():
 
                 sqlite_new_table_statements = [
                     "CREATE INDEX IF NOT EXISTS ix_bookings_pass_code ON bookings (pass_code)",
+                    "CREATE INDEX IF NOT EXISTS ix_bookings_start_time ON bookings (start_time)",
+                    "CREATE INDEX IF NOT EXISTS ix_bookings_end_time ON bookings (end_time)",
+                    """UPDATE bookings SET start_time = (SELECT s.start_time FROM slots s WHERE s.id = bookings.slot_id) WHERE start_time IS NULL AND slot_id IS NOT NULL""",
+                    """UPDATE bookings SET end_time = datetime(start_time, '+' || COALESCE(duration_minutes, 60) || ' minutes') WHERE end_time IS NULL AND start_time IS NOT NULL""",
                     "CREATE UNIQUE INDEX IF NOT EXISTS ix_offers_code ON offers (code)",
                     """CREATE TABLE IF NOT EXISTS stock_holdings (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -442,6 +448,12 @@ async def run_auto_migrations():
                 "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS purpose VARCHAR DEFAULT 'login'",
                 "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0",
                 "ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS start_time TIMESTAMP",
+                "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS end_time TIMESTAMP",
+                "CREATE INDEX IF NOT EXISTS ix_bookings_start_time ON bookings (start_time)",
+                "CREATE INDEX IF NOT EXISTS ix_bookings_end_time ON bookings (end_time)",
+                "UPDATE bookings b SET start_time = s.start_time FROM slots s WHERE b.slot_id = s.id AND b.start_time IS NULL",
+                "UPDATE bookings SET end_time = start_time + (COALESCE(duration_minutes, 60) * INTERVAL '1 minute') WHERE end_time IS NULL AND start_time IS NOT NULL",
                 "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS duration_minutes INTEGER DEFAULT 60",
                 "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS player_count INTEGER DEFAULT 1",
                 "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS extras TEXT",

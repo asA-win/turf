@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,9 +17,18 @@ from app.core.security import (
     sqlite_tx_guard,
 )
 from app.core.websocket_manager import ws_manager
-from app.db.models import Slot, Turf, User
+from app.db.models import Booking, Slot, Turf, User
 from app.db.session import get_db
 from app.schemas.schemas import Slot as SlotSchema, SlotCreate
+from app.services.booking_availability import (
+    ALLOWED_DURATION_MINUTES,
+    PENDING_PAYMENT_LOCK_MINUTES,
+    SLOT_STEP_MINUTES,
+    calculate_duration_base_amount,
+    ensure_window_available,
+    get_overlapping_slots,
+    resolve_booking_window,
+)
 
 router = APIRouter()
 
@@ -33,15 +43,15 @@ async def _acquire_pg_slot_gen_lock(db: AsyncSession, turf_id: int) -> None:
         )
 
 
-@router.get("/", response_model=List[SlotSchema])
-async def read_slots(
+async def _load_turf_and_slots(
+    *,
     turf_id: int,
-    date: Optional[str] = None,
-    skip: int = 0,
-    limit: int = 100,
-    db: AsyncSession = Depends(get_db),
-    current_user: Optional[dict] = Depends(get_optional_current_user),
-):
+    date: Optional[str],
+    skip: int,
+    limit: int,
+    db: AsyncSession,
+    current_user: Optional[dict],
+) -> tuple[Turf, Optional[datetime.date], List[Slot]]:
     if turf_id <= 0:
         raise HTTPException(status_code=400, detail="Invalid turf_id.")
 
@@ -105,20 +115,19 @@ async def read_slots(
                 )
             ).scalar_one_or_none()
             if not day_existing:
-                new_slots = []
                 for hour in range(6, 23):
                     start_dt = day_start.replace(hour=hour)
                     end_dt = start_dt + timedelta(hours=1)
-                    s = Slot(
-                        turf_id=turf_id,
-                        start_time=start_dt,
-                        end_time=end_dt,
-                        is_booked=False,
-                        capacity=10,
-                        current_bookings=0,
+                    db.add(
+                        Slot(
+                            turf_id=turf_id,
+                            start_time=start_dt,
+                            end_time=end_dt,
+                            is_booked=False,
+                            capacity=10,
+                            current_bookings=0,
+                        )
                     )
-                    db.add(s)
-                    new_slots.append(s)
                 await db.commit()
             slots = list((await db.execute(_slots_query())).scalars().all())
 
@@ -132,12 +141,181 @@ async def read_slots(
     if cleared_expired:
         await db.commit()
 
+    return turf, target_date, slots
+
+
+@router.get("/", response_model=List[SlotSchema])
+async def read_slots(
+    turf_id: int,
+    date: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    _, _, slots = await _load_turf_and_slots(
+        turf_id=turf_id,
+        date=date,
+        skip=skip,
+        limit=limit,
+        db=db,
+        current_user=current_user,
+    )
     return slots
+
+
+@router.get("/availability")
+async def read_slot_availability(
+    turf_id: int,
+    date: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    """Return slots, active booked ranges, and 30-minute start/duration availability options."""
+    turf, target_date, slots = await _load_turf_and_slots(
+        turf_id=turf_id,
+        date=date,
+        skip=0,
+        limit=200,
+        db=db,
+        current_user=current_user,
+    )
+    viewer = await resolve_user_from_claims(db, current_user) if current_user else None
+    viewer_id = viewer.id if viewer else None
+    now = datetime.utcnow()
+
+    day_start = slots[0].start_time if slots else datetime.combine(target_date or now.date(), datetime.min.time())
+    day_end = slots[-1].end_time if slots else day_start + timedelta(days=1)
+
+    b_rows = (
+        await db.execute(
+            select(Booking, Slot)
+            .outerjoin(Slot, Booking.slot_id == Slot.id)
+            .filter(
+                Booking.turf_id == turf_id,
+                Booking.status.in_(["confirmed", "pending_payment"]),
+            )
+        )
+    ).all()
+
+    booked_ranges = []
+    slots_with_confirmed: set[int] = set()
+    active_lock_users = {
+        s.locked_by for s in slots if s.locked_until and s.locked_until > now and s.locked_by is not None
+    }
+
+    for b, b_slot in b_rows:
+        b_start = b.start_time or (b_slot.start_time if b_slot else None)
+        b_end = b.end_time or (b_start + timedelta(minutes=int(b.duration_minutes or 60)) if b_start else None)
+        if b_start is None or b_end is None:
+            continue
+        if b_start >= day_end or b_end <= day_start:
+            continue
+        if b.status == "confirmed":
+            for s in slots:
+                if s.start_time and s.end_time and b_start < s.end_time and b_end > s.start_time:
+                    slots_with_confirmed.add(s.id)
+        elif b.status == "pending_payment":
+            still_held = (
+                (b.created_at is not None and (now - b.created_at) < timedelta(minutes=PENDING_PAYMENT_LOCK_MINUTES))
+                or (b.user_id in active_lock_users)
+            )
+            if not still_held or (viewer_id is not None and b.user_id == viewer_id):
+                continue
+        booked_ranges.append({
+            "booking_id": b.id,
+            "start_time": b_start,
+            "end_time": b_end,
+            "duration_minutes": b.duration_minutes or 60,
+            "status": b.status,
+            "booking_type": b.booking_type or "full",
+        })
+
+    def _is_half_hour_free(step_start: datetime) -> Optional[Slot]:
+        step_end = step_start + timedelta(minutes=SLOT_STEP_MINUTES)
+        covering_slot = next(
+            (s for s in slots if s.start_time and s.end_time and s.start_time <= step_start and s.end_time >= step_end),
+            None,
+        )
+        if covering_slot is None:
+            return None
+        if getattr(covering_slot, "is_blocked", False):
+            return None
+        if covering_slot.locked_until and covering_slot.locked_until > now + timedelta(hours=1):
+            return None
+        if covering_slot.locked_until and covering_slot.locked_until > now and (viewer_id is None or covering_slot.locked_by != viewer_id):
+            return None
+        if (covering_slot.is_booked or (covering_slot.current_bookings or 0) > 0) and covering_slot.id not in slots_with_confirmed:
+            return None
+        for r in booked_ranges:
+            if r["booking_type"] == "join":
+                continue
+            if r["start_time"] < step_end and r["end_time"] > step_start:
+                return None
+        return covering_slot
+
+    hourly_rate = Decimal(str(turf.price_per_hour or 0))
+    start_options = []
+    seen_starts: set[datetime] = set()
+    for s in slots:
+        if not s.start_time or not s.end_time:
+            continue
+        cursor = s.start_time
+        while cursor < s.end_time:
+            if cursor not in seen_starts:
+                seen_starts.add(cursor)
+                base_slot = _is_half_hour_free(cursor)
+                if base_slot is not None:
+                    avail_durations = []
+                    for dur in ALLOWED_DURATION_MINUTES:
+                        end_dt = cursor + timedelta(minutes=dur)
+                        check = cursor
+                        ok = True
+                        while check < end_dt:
+                            if _is_half_hour_free(check) is None:
+                                ok = False
+                                break
+                            check += timedelta(minutes=SLOT_STEP_MINUTES)
+                        if ok:
+                            avail_durations.append(dur)
+                    if avail_durations:
+                        start_options.append({
+                            "slot_id": base_slot.id,
+                            "start_time": cursor.isoformat(),
+                            "available_durations": avail_durations,
+                            "pricing": {
+                                str(d): float(calculate_duration_base_amount(price_per_hour=hourly_rate, duration_minutes=d))
+                                for d in avail_durations
+                            },
+                        })
+            cursor += timedelta(minutes=SLOT_STEP_MINUTES)
+
+    return {
+        "turf_id": turf_id,
+        "date": (target_date or day_start.date()).isoformat(),
+        "price_per_hour": float(hourly_rate),
+        "currency": turf.currency or "INR",
+        "slots": [SlotSchema.model_validate(s).model_dump(mode="json") for s in slots],
+        "booked_ranges": [
+            {
+                "booking_id": r["booking_id"],
+                "start_time": r["start_time"].isoformat(),
+                "end_time": r["end_time"].isoformat(),
+                "duration_minutes": r["duration_minutes"],
+                "status": r["status"],
+                "booking_type": r["booking_type"],
+            }
+            for r in booked_ranges
+        ],
+        "start_options": start_options,
+    }
 
 
 @router.post("/{slot_id}/lock", response_model=SlotSchema)
 async def lock_slot(
     slot_id: int,
+    duration_minutes: int = 60,
+    start_time: Optional[datetime] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
@@ -164,28 +342,46 @@ async def lock_slot(
             if owner_status is None or str(owner_status).strip().lower() != "approved":
                 raise HTTPException(status_code=400, detail="Venue is currently unavailable for booking.")
 
-        if slot.is_booked or (slot.current_bookings or 0) >= (slot.capacity or 1):
-            raise HTTPException(status_code=400, detail="Slot already booked")
+        start_dt, end_dt = resolve_booking_window(slot, duration_minutes, start_time)
+        try:
+            overlapping_slots = await ensure_window_available(
+                db,
+                turf_id=slot.turf_id,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                user_id=user.id,
+                booking_type="full",
+                base_slot=slot,
+                for_update=True,
+            )
+        except HTTPException as exc:
+            # Preserve 400 status on legacy single-slot lock conflicts if needed
+            if exc.status_code == 409 and duration_minutes == 60 and start_time is None:
+                raise HTTPException(status_code=400, detail=exc.detail)
+            raise
 
         now = datetime.utcnow()
-        if slot.locked_until and slot.locked_until > now + timedelta(hours=1):
-            raise HTTPException(status_code=400, detail="Slot is blocked by venue management")
-        if slot.locked_until and slot.locked_until > now and slot.locked_by != user.id:
-            raise HTTPException(status_code=400, detail="Slot is temporarily locked by another user")
-
-        slot.locked_until = now + timedelta(minutes=10)
-        slot.locked_by = user.id
+        lock_expiry = now + timedelta(minutes=10)
+        for s in overlapping_slots:
+            s.locked_until = lock_expiry
+            s.locked_by = user.id
+            db.add(s)
 
         await db.commit()
-        await db.refresh(slot)
+        for s in overlapping_slots:
+            await db.refresh(s)
 
-    await ws_manager.broadcast(f"slots_{slot.turf_id}", {
-        "type": "slot_locked",
-        "slot_id": slot.id,
-        "turf_id": slot.turf_id,
-        "locked_until": slot.locked_until.isoformat() if slot.locked_until else None,
-        "locked_by": slot.locked_by,
-    })
+    for s in overlapping_slots:
+        await ws_manager.broadcast(f"slots_{s.turf_id}", {
+            "type": "slot_locked",
+            "slot_id": s.id,
+            "turf_id": s.turf_id,
+            "locked_until": s.locked_until.isoformat() if s.locked_until else None,
+            "locked_by": s.locked_by,
+            "start_time": start_dt.isoformat(),
+            "end_time": end_dt.isoformat(),
+            "duration_minutes": duration_minutes,
+        })
 
     return slot
 
@@ -193,15 +389,17 @@ async def lock_slot(
 @router.post("/{slot_id}/unlock", response_model=SlotSchema)
 async def unlock_slot(
     slot_id: int,
+    duration_minutes: int = 60,
+    start_time: Optional[datetime] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    """Release a temporary customer lock on a slot (expired, abandoned, or failed booking)."""
+    """Release a temporary customer lock on a slot or multi-slot range."""
     user = await require_db_user(db, current_user)
     if slot_id <= 0:
         raise HTTPException(status_code=400, detail="Invalid slot_id.")
     is_sqlite = is_sqlite_session(db)
-    released = False
+    released_slots: List[Slot] = []
 
     async with sqlite_tx_guard(db, "bookings"):
         slot_stmt = select(Slot).filter(Slot.id == slot_id)
@@ -211,38 +409,61 @@ async def unlock_slot(
         if not slot:
             raise HTTPException(status_code=404, detail="Slot not found")
 
-        if slot.is_booked:
+        if slot.is_booked and duration_minutes == 60 and start_time is None:
             raise HTTPException(status_code=400, detail="Cannot unlock an already booked slot")
 
-        now = datetime.utcnow()
-        if slot.locked_until is None or slot.locked_until <= now:
-            if slot.locked_until is not None or slot.locked_by is not None:
-                slot.locked_until = None
-                slot.locked_by = None
-                await db.commit()
-                await db.refresh(slot)
-                released = True
-        else:
-            if slot.locked_until > now + timedelta(hours=1):
-                raise HTTPException(status_code=403, detail="Slot is blocked by venue management")
-            if slot.locked_by != user.id and user.role != "admin":
-                turf = (await db.execute(select(Turf).filter(Turf.id == slot.turf_id))).scalar_one_or_none()
-                if not turf or turf.owner_id != user.id:
-                    raise HTTPException(status_code=403, detail="Not authorized to unlock a slot held by another user")
-            slot.locked_until = None
-            slot.locked_by = None
-            await db.commit()
-            await db.refresh(slot)
-            released = True
+        start_dt, end_dt = resolve_booking_window(slot, duration_minutes, start_time)
+        target_slots = await get_overlapping_slots(
+            db,
+            turf_id=slot.turf_id,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            for_update=True,
+        )
 
-    if released:
-        await ws_manager.broadcast(f"slots_{slot.turf_id}", {
+        now = datetime.utcnow()
+        turf = None
+        for s in target_slots:
+            if s.is_booked:
+                continue
+            if s.locked_until is None or s.locked_until <= now:
+                if s.locked_until is not None or s.locked_by is not None:
+                    s.locked_until = None
+                    s.locked_by = None
+                    db.add(s)
+                    released_slots.append(s)
+            else:
+                if s.locked_until > now + timedelta(hours=1):
+                    if len(target_slots) == 1:
+                        raise HTTPException(status_code=403, detail="Slot is blocked by venue management")
+                    continue
+                if s.locked_by != user.id and user.role != "admin":
+                    if turf is None:
+                        turf = (await db.execute(select(Turf).filter(Turf.id == s.turf_id))).scalar_one_or_none()
+                    if not turf or turf.owner_id != user.id:
+                        if len(target_slots) == 1:
+                            raise HTTPException(status_code=403, detail="Not authorized to unlock a slot held by another user")
+                        continue
+                s.locked_until = None
+                s.locked_by = None
+                db.add(s)
+                released_slots.append(s)
+
+        if released_slots:
+            await db.commit()
+            for s in released_slots:
+                await db.refresh(s)
+
+    for s in released_slots:
+        await ws_manager.broadcast(f"slots_{s.turf_id}", {
             "type": "slot_released",
-            "slot_id": slot.id,
-            "turf_id": slot.turf_id,
-            "is_booked": slot.is_booked,
-            "current_bookings": slot.current_bookings,
-            "capacity": slot.capacity,
+            "slot_id": s.id,
+            "turf_id": s.turf_id,
+            "is_booked": s.is_booked,
+            "current_bookings": s.current_bookings,
+            "capacity": s.capacity,
+            "start_time": s.start_time.isoformat() if s.start_time else None,
+            "end_time": s.end_time.isoformat() if s.end_time else None,
         })
 
     return slot

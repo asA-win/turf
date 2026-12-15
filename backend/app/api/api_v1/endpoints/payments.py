@@ -21,6 +21,10 @@ from app.db.models import (
     Turf,
 )
 from app.db.session import get_db
+from app.services.booking_availability import (
+    calculate_duration_base_amount,
+    validate_duration_minutes,
+)
 from app.services.commission_service import (
     calculate_booking_financials,
     get_effective_commission_policy,
@@ -49,7 +53,7 @@ class CouponValidateRequest(BaseModel):
 class BookingQuoteRequest(BaseModel):
     turf_id: int
     booking_type: str = "full"
-    duration_minutes: int = Field(default=60, ge=30, le=480)
+    duration_minutes: int = Field(default=60, ge=60, le=240)
     player_count: int = Field(default=1, ge=1, le=30)
     coupon_code: Optional[str] = None
 
@@ -58,7 +62,8 @@ class BookingPaymentInitiateRequest(BaseModel):
     turf_id: int
     slot_id: int
     booking_type: str = "full"
-    duration_minutes: int = Field(default=60, ge=30, le=480)
+    duration_minutes: int = Field(default=60, ge=60, le=240)
+    start_time: Optional[datetime] = None
     player_count: int = Field(default=1, ge=1, le=30)
     extras: Optional[str] = None
     coupon_code: Optional[str] = None
@@ -150,9 +155,14 @@ async def quote_booking_price(
     if not turf:
         raise HTTPException(status_code=404, detail="Turf not found")
 
+    validate_duration_minutes(req.duration_minutes)
     hourly = Decimal(str(turf.price_per_hour or 0))
-    hours = Decimal(str(req.duration_minutes)) / Decimal("60")
-    base_amount = _q(hourly * hours)
+    base_amount = calculate_duration_base_amount(
+        price_per_hour=hourly,
+        duration_minutes=req.duration_minutes,
+        booking_type=req.booking_type,
+        player_count=req.player_count,
+    )
 
     discount_amount = Decimal("0.00")
     applied_code: Optional[str] = None
@@ -197,6 +207,7 @@ async def initiate_booking_checkout(
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
 
+    validate_duration_minutes(req.duration_minutes)
     idem = (req.idempotency_key or "").strip() or f"bk_{user.id}_{req.slot_id}_{secrets.token_hex(8)}"
     return await initiate_booking_payment(
         db,
@@ -205,6 +216,7 @@ async def initiate_booking_checkout(
         slot_id=req.slot_id,
         booking_type=req.booking_type,
         duration_minutes=req.duration_minutes,
+        start_time=req.start_time,
         player_count=req.player_count,
         extras=req.extras,
         coupon_code=req.coupon_code,

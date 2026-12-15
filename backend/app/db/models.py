@@ -73,6 +73,8 @@ class Booking(Base):
     turf_id = Column(Integer, ForeignKey("turfs.id"))
     slot_id = Column(Integer, ForeignKey("slots.id"))
     booking_date = Column(DateTime, default=datetime.utcnow)
+    start_time = Column(DateTime, nullable=True, index=True)
+    end_time = Column(DateTime, nullable=True, index=True)
     total_price = Column(Numeric(12, 2))
     currency = Column(String(3), default="INR", nullable=False, server_default=text("'INR'"))
     base_amount = Column(Numeric(12, 2), nullable=True)
